@@ -210,6 +210,7 @@ run_one() {
                 export DE_BITCODE_FILE="forkserver.bc"
             fi
             export DE_SHARED_FILE="shared.bc"
+            export DE_LIB_INCLUDE="-I $wrap/include"
             export DE_CLANGXX="$(llvm-config --bindir)/clang++"   # same clang as the build
 
             # The relink needs the split harness (shared.bc + this variant's

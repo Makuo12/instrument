@@ -205,6 +205,7 @@ run_one() {
             export DE_BITCODE_FILE="forkserver.bc"
         fi
         export DE_SHARED_FILE="shared.bc"
+        export DE_LIB_INCLUDE="-I $wrap/include"
         export DE_CLANGXX="$DE_CLANGXX_PATH"
 
         # Relink inputs: the split harness, plus for the persistent harness the
