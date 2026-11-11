@@ -195,7 +195,6 @@ run_one() {
         : > "$META_DATA_FILE"; : > "$LOOP_THRESHOLD_FILE"
         export OUTPUT_HOME="$output"            # per-run copy: rebuilds stay private
         export DE_EDGE_MAX=2000
-        export DE_EDGE_ARC="$ARC"               # must match how build.sh linked
         export BASE_ADDRESS=0x400000
         if [[ "$FUZZER" = de_single ]]; then
             export DE_IR_FILE="main.persistent.ll"
