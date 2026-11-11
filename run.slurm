@@ -200,7 +200,7 @@ run_one() {
             export LOOP_THRESHOLD_FILE="$FASTROOT/fuzzer_loop_threshold.txt"
             : > "$META_DATA_FILE"; : > "$LOOP_THRESHOLD_FILE"
             export OUTPUT_HOME="$output"           # per-run copy: rebuilds stay private
-            export DE_EDGE_MAX=2000
+            export DE_EDGE_MAX=3000
             
             export BASE_ADDRESS=0x400000
             # IR that remove_edge rewrites, relative to OUTPUT_HOME.
