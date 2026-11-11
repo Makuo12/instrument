@@ -88,7 +88,7 @@ done
 # ------------------------------------------------------------------ #
 # Paths                                                              #
 # ------------------------------------------------------------------ #
-WRAP="${WRAP:-$HOME/instrument}"
+WRAP="${WRAP:-$HOME/$(pwd)}"
 AFLPP="${AFLPP:-$WRAP/../AFLplusplus}"
 SEEDS="${SEEDS:-$WRAP/testcases/pdf}"
 tmp_base="${TMPDIR:-/tmp}"
@@ -197,6 +197,14 @@ run_one() {
         export DE_EDGE_MAX=2000
         export DE_EDGE_ARC="$ARC"               # must match how build.sh linked
         export BASE_ADDRESS=0x400000
+        if [[ "$FUZZER" = de_single ]]; then
+            export DE_IR_FILE="main.persistent.ll"
+            export DE_BITCODE_FILE="persistent.bc"
+        else
+            export DE_IR_FILE="main.forkserver.ll"
+            export DE_BITCODE_FILE="forkserver.bc"
+        fi
+        export DE_SHARED_FILE="shared.bc"
         export DE_CLANGXX="$DE_CLANGXX_PATH"
 
         # Relink inputs: the split harness, plus for the persistent harness the

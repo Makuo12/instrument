@@ -202,6 +202,14 @@ run_one() {
             export DE_EDGE_MAX=2000
             export DE_EDGE_ARC=1                   # bfd + --image-base, like the arc build
             export BASE_ADDRESS=0x400000
+            if [[ "$FUZZER" = de_single ]]; then
+                export DE_IR_FILE="main.persistent.ll"
+                export DE_BITCODE_FILE="persistent.bc"
+            else
+                export DE_IR_FILE="main.forkserver.ll"
+                export DE_BITCODE_FILE="forkserver.bc"
+            fi
+            export DE_SHARED_FILE="shared.bc"
             export DE_CLANGXX="$(llvm-config --bindir)/clang++"   # same clang as the build
 
             # The relink needs the split harness (shared.bc + this variant's
