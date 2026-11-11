@@ -22,7 +22,7 @@
 #   ./run_trap.sh -r 4 -c 4 -s 4 -a all        # 16 runs, one per L3 cluster
 #
 # Environment overrides:
-#   WRAP     build dir with output/ from build.sh   (default $HOME/instrument)
+#   WRAP     build dir with output/ from build.sh   (default: current dir)
 #   AFLPP    patched AFL++ checkout                 (default $WRAP/../AFLplusplus)
 #   SEEDS    seed directory                         (default $WRAP/testcases/pdf)
 #   TMPDIR   fuzzer output dirs                     (default /tmp)
@@ -146,7 +146,7 @@ run_one() {
     unset AFL_DISABLE_TRIM OUTPUT_HOME \
           META_DATA_FILE LOOP_THRESHOLD_FILE \
           ORACLE_META_DATA_FILE ORACLE_LOOP_THRESHOLD_FILE FOR_DE_INSTRUMENT \
-          DE_EDGE_MAX DE_EDGE_ARC DE_CLANGXX DE_LINK_EXTRA BASE_ADDRESS \
+          DE_EDGE_MAX DE_EDGE_ARC DE_CLANGXX DE_LINK_EXTRA DE_IR_FILE BASE_ADDRESS \
           LOG_FILE TRAP_PERSIST_CNT
 
     local runner FULL_ID
@@ -196,19 +196,19 @@ run_one() {
         export OUTPUT_HOME="$output"            # per-run copy: rebuilds stay private
         export DE_EDGE_MAX=2000
         export BASE_ADDRESS=0x400000
-        if [[ "$FUZZER" = de_single ]]; then
+        # Rebuild link mode must match how build.sh linked the oracle. Only
+        # IR that remove_edge rewrites, relative to OUTPUT_HOME.
+        if [ "$FUZZER" = de_single ]; then
             export DE_IR_FILE="main.persistent.ll"
-            export DE_BITCODE_FILE="persistent.bc"
         else
             export DE_IR_FILE="main.forkserver.ll"
-            export DE_BITCODE_FILE="forkserver.bc"
         fi
-        export DE_SHARED_FILE="shared.bc"
-        export DE_LIB_INCLUDE="-I $WRAP/include"
         export DE_CLANGXX="$DE_CLANGXX_PATH"
 
-        # Relink inputs: the split harness, plus for the persistent harness the
-        # closure runtime and the same --wrap flags as build.sh (WRAP_FLAGS).
+        # afl-fuzz links only the IR; everything else comes from DE_LINK_EXTRA:
+        # the split harness (shared.bc + this variant's harness .bc), plus for
+        # the persistent harness the closure runtime and the same --wrap flags
+        # as build.sh (WRAP_FLAGS).
         DE_LINK_EXTRA="$output/shared.bc $HARNESS_BC"
         if [ "$FUZZER" = de_single ]; then
             DE_LINK_EXTRA="$DE_LINK_EXTRA \

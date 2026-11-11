@@ -50,7 +50,7 @@ set -uo pipefail
 RUNS=4                                             # runs of each fuzzer per node (x2 nodes)
 FUZZERS=(aflpp_no aflpp aflpp_persist forkserver deforkserver single de_single)
 CLUSTER=4                                          # cores per L3 cluster (EPYC 7702)
-FUZZ_SECONDS="${FUZZ_SECONDS:-$((24*60*60))}"      # 24 hours
+FUZZ_SECONDS="${FUZZ_SECONDS:-$((24*60*60))}"      # default 24 hours
 tmp_base="${TMPDIR:-/tmp}"
 tmpfs_base="${TMPFS:-/tmp}"
 # Job id shared by all array tasks, and run-number offset so tasks don't reuse numbers
@@ -108,7 +108,7 @@ run_one() {
     unset AFL_TRAP_MODE AFL_DISABLE_TRIM OUTPUT_HOME \
           META_DATA_FILE LOOP_THRESHOLD_FILE \
           ORACLE_META_DATA_FILE ORACLE_LOOP_THRESHOLD_FILE FOR_DE_INSTRUMENT \
-          DE_EDGE_MAX DE_EDGE_ARC DE_CLANGXX DE_LINK_EXTRA BASE_ADDRESS \
+          DE_EDGE_MAX DE_EDGE_ARC DE_CLANGXX DE_LINK_EXTRA DE_IR_FILE BASE_ADDRESS \
           LOG_FILE TRAP_PERSIST_CNT
     FASTROOT=""
 
@@ -145,6 +145,7 @@ run_one() {
         cd "$WORK_DIR"
         ;;
     forkserver|deforkserver|single|de_single)
+        export DE_EDGE_ARC=1                   
         # Trap-mode AFL++: all four share one build. build.sh (wrap=$HOME/instrument
         # on arc) puts both oracles (forkserver.oracle, persistent.oracle) and
         # everything the de-instrumentation relink needs into $wrap/output.
@@ -200,21 +201,19 @@ run_one() {
             : > "$META_DATA_FILE"; : > "$LOOP_THRESHOLD_FILE"
             export OUTPUT_HOME="$output"           # per-run copy: rebuilds stay private
             export DE_EDGE_MAX=2000
-            export DE_EDGE_ARC=1                   # bfd + --image-base, like the arc build
+            
             export BASE_ADDRESS=0x400000
-            if [[ "$FUZZER" = de_single ]]; then
+            # IR that remove_edge rewrites, relative to OUTPUT_HOME.
+            if [ "$FUZZER" = de_single ]; then
                 export DE_IR_FILE="main.persistent.ll"
-                export DE_BITCODE_FILE="persistent.bc"
             else
                 export DE_IR_FILE="main.forkserver.ll"
-                export DE_BITCODE_FILE="forkserver.bc"
             fi
-            export DE_SHARED_FILE="shared.bc"
-            export DE_LIB_INCLUDE="-I $wrap/include"
             export DE_CLANGXX="$(llvm-config --bindir)/clang++"   # same clang as the build
 
-            # The relink needs the split harness (shared.bc + this variant's
-            # harness .bc). The persistent harness also needs the closure
+            # afl-fuzz links only the IR; everything else comes from
+            # DE_LINK_EXTRA: the split harness (shared.bc + this variant's
+            # harness .bc), plus for the persistent harness the closure
             # runtime and the same --wrap flags as build.sh (WRAP_FLAGS).
             DE_LINK_EXTRA="$output/shared.bc $HARNESS_BC"
             if [ "$FUZZER" = de_single ]; then
