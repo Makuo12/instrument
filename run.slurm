@@ -170,6 +170,7 @@ run_one() {
             export TRAP_PERSIST_CNT=1000000 ;;     # same as single
         esac
         output="$runner/output_${JOB}_${N}"        # per-run copy (de-instrumentation rewrites it)
+        rm -rf "$runner"
         rm -rf "$output"; mkdir -p "$output"
         cp -r "$wrap/output/." "$output/"          # oracles, .bc, .ll, remove_edge, runtime .o
 

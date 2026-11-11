@@ -59,7 +59,7 @@ int writeToFile(Module &M, const char *outputFile) {
     return 1;
   }
   M.print(Out, nullptr);
-  errs() << "Wrote transformed IR to main.transformed.ll\n";
+  errs() << "Wrote transformed IR to << " << outputFile << "\n";
   return 0;
 }
 
