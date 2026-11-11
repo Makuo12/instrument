@@ -2,7 +2,7 @@
 #SBATCH --job-name=fuzz_seven
 #SBATCH --partition=normal_q
 #SBATCH --account=fuzzing
-#SBATCH --time=1:30:00
+#SBATCH --time=25:30:00
 #SBATCH --constraint=amd
 #SBATCH --nodes=1
 #SBATCH --exclusive
@@ -50,7 +50,7 @@ set -uo pipefail
 RUNS=4                                             # runs of each fuzzer per node (x2 nodes)
 FUZZERS=(aflpp_no aflpp aflpp_persist forkserver deforkserver single de_single)
 CLUSTER=4                                          # cores per L3 cluster (EPYC 7702)
-FUZZ_SECONDS="${FUZZ_SECONDS:-$((1*60*60))}"      # 24 hours
+FUZZ_SECONDS="${FUZZ_SECONDS:-$((24*60*60))}"      # 24 hours
 tmp_base="${TMPDIR:-/tmp}"
 tmpfs_base="${TMPFS:-/tmp}"
 # Job id shared by all array tasks, and run-number offset so tasks don't reuse numbers
