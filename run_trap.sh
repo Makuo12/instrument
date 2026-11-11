@@ -88,7 +88,7 @@ done
 # ------------------------------------------------------------------ #
 # Paths                                                              #
 # ------------------------------------------------------------------ #
-WRAP="${WRAP:-$HOME/$(pwd)}"
+WRAP="${WRAP:-$(pwd)}"
 AFLPP="${AFLPP:-$WRAP/../AFLplusplus}"
 SEEDS="${SEEDS:-$WRAP/testcases/pdf}"
 tmp_base="${TMPDIR:-/tmp}"
