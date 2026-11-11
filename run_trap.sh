@@ -197,6 +197,7 @@ run_one() {
         export DE_EDGE_MAX=2000
         export BASE_ADDRESS=0x400000
         # Rebuild link mode must match how build.sh linked the oracle. Only
+        # export when on: afl-fuzz treats any set value as "on".
         # IR that remove_edge rewrites, relative to OUTPUT_HOME.
         if [ "$FUZZER" = de_single ]; then
             export DE_IR_FILE="main.persistent.ll"
@@ -237,13 +238,19 @@ run_one() {
     local PIN=()
     [ -n "$CORE" ] && PIN=(taskset -c "$CORE")
 
+    # Line-buffered output: stdout to a file is block-buffered by default,
+    # which made the log show "Spinning up the fork server" before the
+    # "De-instrumenting" line that actually came first.
+    local LINEBUF=()
+    command -v stdbuf >/dev/null && LINEBUF=(stdbuf -oL -eL)
+
     local FUZZ_PID="" rc=0
     trap '[ -n "$FUZZ_PID" ] && kill -INT "$FUZZ_PID" 2>/dev/null || true' TERM INT
 
     # -z: no deterministic stages. SIGINT makes afl-fuzz write final stats.
     # pdftotext needs "@@ /dev/null"; the harness ignores the 2nd arg.
     "${PIN[@]}" timeout -s INT --kill-after=120 "$FUZZ_SECONDS" \
-        "$FUZZ_BIN" -z -i "$tmp_input" -o "$OUTROOT" -t 5000 -m 2048 -- \
+        "${LINEBUF[@]}" "$FUZZ_BIN" -z -i "$tmp_input" -o "$OUTROOT" -t 5000 -m 2048 -- \
         "$SUT" @@ /dev/null &
     FUZZ_PID=$!
     wait "$FUZZ_PID" || rc=$?
