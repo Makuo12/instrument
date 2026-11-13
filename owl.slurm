@@ -17,7 +17,7 @@
 #   short test: FUZZ_SECONDS=900 sbatch --time=00:30:00 fuzz_owl.slurm
 #
 # Seven fuzzers, every run pinned to its own core:
-#   aflpp_no       stock AFL++ on pdftotext.stable_no_trim, trimming disabled
+#   aflpp_no       stock AFL++ on pdftotext.stable, trimming disabled (AFL_DISABLE_TRIM=1)
 #   aflpp          stock AFL++ on pdftotext.stable  (fork per input)
 #   aflpp_persist  stock AFL++ on pdftotext.persist (persistent, __AFL_LOOP)
 #   forkserver     AFL++ trap mode, fork-server harness, no de-instrumentation
@@ -30,23 +30,24 @@
 # --constraint=avx512; owl[161-168] also have avx512 but are 3 TB large-memory
 # nodes (some with 128 cores), so they are excluded.
 #
-# Core layout: cores come in 8-core groups sharing one 32 MB L3 cache (0-7,
-# 8-15, ...): 12 groups, 6 per socket (cores 0-47 = socket 0, 48-95 =
-# socket 1). Group 0 (cores 0-7) is left idle: core 0 runs the OS and this
-# script. Each node runs 7 instances (one of each fuzzer) on 7 of the
-# remaining 11 groups, so every run has its own core AND its own L3 cache.
-# Even array tasks mirror the layout, so each fuzzer gets 2 runs on each
-# socket and 2 different L3 groups over the 4 nodes.
+# Core layout: the EPYC 9454 has 8 chiplets per socket with 6 cores enabled
+# each, and each chiplet's 6 cores share one 32 MB L3 cache (0-5, 6-11, ...,
+# confirmed on owl041): 16 groups, 8 per socket (cores 0-47 = socket 0,
+# 48-95 = socket 1). Group 0 (cores 0-5) is left idle: core 0 runs the OS
+# and this script. Each node runs 7 instances (one of each fuzzer) on every
+# other group, so every run has its own core AND its own L3 cache, with an
+# idle group between neighbours. Even array tasks mirror the layout, so each
+# fuzzer gets 2 runs on each socket and 2 different L3 groups over the 4 nodes.
 #
-    #          aflpp_no aflpp aflpp_persist forkserver deforkserver single de_single
-#   run1 (task 1):   9    17            33         41           57     65        81
-#   run2 (task 2):  81    73            57         49           33     25         9
-#   run3 (task 3):   9    17            33         41           57     65        81
-#   run4 (task 4):  81    73            57         49           33     25         9
+#          aflpp_no aflpp aflpp_persist forkserver deforkserver single de_single
+#   run1 (task 1):   7    19            31         43           55     67        79
+#   run2 (task 2):  85    73            61         49           37     25        13
+#   run3 (task 3):   7    19            31         43           55     67        79
+#   run4 (task 4):  85    73            61         49           37     25        13
 set -uo pipefail
 RUNS=1                                             # runs of each fuzzer per node (x4 nodes)
 FUZZERS=(aflpp_no aflpp aflpp_persist forkserver deforkserver single de_single)
-CLUSTER=8                                          # cores per L3 group (EPYC 9454)
+CLUSTER=6                                          # cores per L3 group (EPYC 9454: 6 per chiplet)
 EXPECT_CORES=96
 EXPECT_MEM=773608                                  # MB, standard owl[001-160] node
 FUZZ_SECONDS="${FUZZ_SECONDS:-$((24*60*60))}"      # default 24 hours
@@ -74,9 +75,9 @@ fi
 lscpu | grep -E "Socket\(s\)|Thread\(s\) per core|Core\(s\) per socket"
 L3_CPU9="$(cat /sys/devices/system/cpu/cpu9/cache/index3/shared_cpu_list 2>/dev/null || echo unknown)"
 SOCK_CPU48="$(cat /sys/devices/system/cpu/cpu48/topology/physical_package_id 2>/dev/null || echo unknown)"
-echo "L3 shared by cpu9: $L3_CPU9 (expected 8-15); socket of cpu48: $SOCK_CPU48 (expected 1)"
-if [ "$L3_CPU9" != "8-15" ]; then
-    echo "WARNING: L3 groups are not 8-core blocks; runs may share caches" >&2
+echo "L3 shared by cpu9: $L3_CPU9 (expected 6-11); socket of cpu48: $SOCK_CPU48 (expected 1)"
+if [ "$L3_CPU9" != "6-11" ]; then
+    echo "WARNING: L3 groups are not 6-core blocks; runs may share caches" >&2
 fi
 if [ "$SOCK_CPU48" != "1" ]; then
     echo "WARNING: cores 48-95 are not socket 1; runs may not be split evenly" >&2
@@ -116,19 +117,22 @@ run_one() {
         # Stock AFL++ (normal instrumentation, afl-clang-fast builds).
         # aflpp_persist uses the __AFL_LOOP build; afl-fuzz detects persistent
         # mode from the binary, the command line is the same.
+        # VARIANT picks the binary, TAG names the run. aflpp_no uses the same
+        # pdftotext.stable binary as aflpp; the only difference is that
+        # afl-fuzz skips trimming (AFL_DISABLE_TRIM=1).
         case "$FUZZER" in
         aflpp_no)
-            VARIANT="stable_no_trim"
+            VARIANT="stable"; TAG="stable_no_trim"
             export AFL_DISABLE_TRIM=1 ;;
         aflpp)
-            VARIANT="stable" ;;
+            VARIANT="stable"; TAG="stable" ;;
         aflpp_persist)
-            VARIANT="persist" ;;
+            VARIANT="persist"; TAG="persist" ;;
         esac
         PROGRAM="pdftotext"
         wrap="$HOME/afl_build"
         AFL_ROOT="$HOME/afl++"
-        FULL_ID="${PROGRAM}_${VARIANT}_${JOB}_${N}"
+        FULL_ID="${PROGRAM}_${TAG}_${JOB}_${N}"
         RESULTS_DIR="$wrap/results"
         tmp_input="$tmp_base/in_${FULL_ID}"
         BIN_DIR="$tmp_base/bin_${FULL_ID}"
@@ -280,9 +284,9 @@ run_one() {
 }
 
 # Launch. Slot s (0..TOTAL-1) goes to L3 group 1 + s * (NCLUSTERS-1) / TOTAL,
-# spreading the 7 runs evenly over groups 1..11 (group 0 stays idle); the run
-# uses core 1 of its group. With 7 runs that is groups 1,2,4,5 on socket 0
-# and 7,8,10 on socket 1.
+# spreading the 7 runs evenly over groups 1..15 (group 0 stays idle); the run
+# uses core 1 of its group. With 7 runs that is groups 1,3,5,7 on socket 0
+# and 9,11,13 on socket 1.
 # Even array tasks mirror the layout (group g -> NCLUSTERS-1-g): a fuzzer on
 # socket 0 in odd tasks is on socket 1 in even tasks and vice versa, so over
 # the 4 nodes every fuzzer gets 2 runs on each socket.
