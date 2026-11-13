@@ -39,11 +39,11 @@ typedef struct
     UT_hash_handle hh;
 } LoopThresholdEntry;
 
-#define LOOP_START_ADD 10
-#define BUCKET_INC 32
-#define MULTI_INC 4
-#define ADD_INC 10
-#define BUCKET_SMALL_INC 2
+#define LOOP_START_ADD 20
+// #define BUCKET_INC 32
+// #define MULTI_INC 4
+#define ADD_INC 20
+#define BUCKET_SMALL_INC 4
 
 #define HAVOC_BASE_CYCLES 500  /* havoc execs at perf_score == 100  */
 #define SPLICE_BASE_CYCLES 250 /* splice execs at perf_score == 100 */

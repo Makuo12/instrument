@@ -55,7 +55,7 @@ void trap_handler(int sig, siginfo_t *info, void *ctx)
         uintptr_t num_addr = cmp_addr + 1;
         memcpy(&value, (void *)num_addr, sizeof(value));
         if (value <= 1)
-            new_value = 2;
+            new_value = 4;
         else if (value < LOOP_START_ADD)
             new_value = value + BUCKET_SMALL_INC;
         else
@@ -76,9 +76,9 @@ void trap_handler(int sig, siginfo_t *info, void *ctx)
         }
 
         if (new_value <= LOOP_START_ADD)
-            bucket_value = new_value / 2;
+            bucket_value = new_value / 4;
         else
-            bucket_value = 5 + ((new_value / 10) - 1);
+            bucket_value = 5 + ((new_value / 20) - 1);
 
         record_hit(index_block, (uint32_t)bucket_value + 1, 1);
     }
