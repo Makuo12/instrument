@@ -17,7 +17,7 @@
 #   short test: FUZZ_SECONDS=900 sbatch --time=00:30:00 fuzz_seven.slurm
 #
 # Seven fuzzers, RUNS runs each, every run pinned to its own core:
-#   aflpp_no       stock AFL++ on pdftotext.stable_no_trim, trimming disabled
+#   aflpp_no       stock AFL++ on pdftotext.stable, trimming disabled (AFL_DISABLE_TRIM=1)
 #   aflpp          stock AFL++ on pdftotext.stable  (fork per input)
 #   aflpp_persist  stock AFL++ on pdftotext.persist (persistent, __AFL_LOOP)
 #   forkserver     AFL++ trap mode, fork-server harness, no de-instrumentation
@@ -117,19 +117,22 @@ run_one() {
         # Stock AFL++ (normal instrumentation, afl-clang-fast builds).
         # aflpp_persist uses the __AFL_LOOP build; afl-fuzz detects persistent
         # mode from the binary, the command line is the same.
+        # VARIANT picks the binary, TAG names the run. aflpp_no uses the same
+        # pdftotext.stable binary as aflpp; the only difference is that
+        # afl-fuzz skips trimming (AFL_DISABLE_TRIM=1).
         case "$FUZZER" in
         aflpp_no)
-            VARIANT="stable_no_trim"
+            VARIANT="stable"; TAG="stable_no_trim"
             export AFL_DISABLE_TRIM=1 ;;
         aflpp)
-            VARIANT="stable" ;;
+            VARIANT="stable"; TAG="stable" ;;
         aflpp_persist)
-            VARIANT="persist" ;;
+            VARIANT="persist"; TAG="persist" ;;
         esac
         PROGRAM="pdftotext"
         wrap="$HOME/afl_build"
         AFL_ROOT="$HOME/afl++"
-        FULL_ID="${PROGRAM}_${VARIANT}_${JOB}_${N}"
+        FULL_ID="${PROGRAM}_${TAG}_${JOB}_${N}"
         RESULTS_DIR="$wrap/results"
         tmp_input="$tmp_base/in_${FULL_ID}"
         BIN_DIR="$tmp_base/bin_${FULL_ID}"
@@ -145,7 +148,7 @@ run_one() {
         cd "$WORK_DIR"
         ;;
     forkserver|deforkserver|single|de_single)
-        export DE_EDGE_ARC=1                   
+        export DE_EDGE_ARC=1
         # Trap-mode AFL++: all four share one build. build.sh (wrap=$HOME/instrument
         # on arc) puts both oracles (forkserver.oracle, persistent.oracle) and
         # everything the de-instrumentation relink needs into $wrap/output.
@@ -201,7 +204,7 @@ run_one() {
             : > "$META_DATA_FILE"; : > "$LOOP_THRESHOLD_FILE"
             export OUTPUT_HOME="$output"           # per-run copy: rebuilds stay private
             export DE_EDGE_MAX=3000
-            
+
             export BASE_ADDRESS=0x400000
             # IR that remove_edge rewrites, relative to OUTPUT_HOME.
             if [ "$FUZZER" = de_single ]; then
