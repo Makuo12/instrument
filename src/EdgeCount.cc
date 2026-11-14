@@ -6,15 +6,20 @@ using namespace llvm;
 using namespace llvm;
 using namespace std;
 
-// Splits HeaderBB at its first insertion point and inserts:
-//   %cval = load counter
-//   if (%cval < 5) { asm "nop"; }
-//   counter = %cval + 1
-#include "llvm/Transforms/Utils/LoopUtils.h" // InsertPreheaderForLoop
+// For each loop:
+//   loop_counters[slot] = 0          ; on every edge entering the loop
+//   header:
+//     %cval = load counter
+//     if (%cval > threshold) trap
+//     counter = %cval + 1
+#include "llvm/ADT/STLExtras.h" // is_contained
+#include "llvm/IR/CFG.h"        // predecessors
+#include "llvm/Transforms/Utils/LoopUtils.h"
 
 #include <cassert>
 #include <cstdint>
 #include <string>
+#include <utility>
 
 using namespace llvm;
 
@@ -46,19 +51,22 @@ Function *getOrCreateResetFn(Module &M)
 // instrumentation must agree on which functions are visited, so this can't
 // be duplicated inline.
 // non-static: used from Instrumentation.cc and EdgeCount.cc
-bool shouldProcessFunction(Function &F) {
-  if (F.isDeclaration()) return false;
+bool shouldProcessFunction(Function &F)
+{
+    if (F.isDeclaration())
+        return false;
 
-  StringRef N = F.getName();
-  if (N == "main" || N == kResetFnName) return false;
+    StringRef N = F.getName();
+    if (N == "main" || N == kResetFnName)
+        return false;
 
-  // Your runtime + linker wrappers (prefix match only)
-  if (N.starts_with("__untracer") || N.starts_with("__runtime") ||
-      N.starts_with("__wrap_") || N.starts_with("__real_") ||
-      N == "__clang_call_terminate")
-    return false;
+    // Your runtime + linker wrappers (prefix match only)
+    if (N.starts_with("__untracer") || N.starts_with("__runtime") ||
+        N.starts_with("__wrap_") || N.starts_with("__real_") ||
+        N == "__clang_call_terminate")
+        return false;
 
-  return true;
+    return true;
 }
 
 // Body: one memset over the whole counter array.
@@ -96,7 +104,16 @@ bool shouldSkipFunction(const Function &F)
     return F.isDeclaration() || F.getName() == kResetFnName;
 }
 
-void collectHeaders(Function &F, SmallVectorImpl<BasicBlock *> &Out)
+// One instrumented loop: its header plus every predecessor of the header
+// that lies outside the loop (i.e. every block from which the loop can be
+// entered). Captured here because LoopInfo doesn't outlive collectHeaders().
+struct LoopSite
+{
+    BasicBlock *Header;
+    SmallVector<BasicBlock *, 2> EntryPreds;
+};
+
+void collectHeaders(Function &F, SmallVectorImpl<LoopSite> &Out)
 {
     if (shouldSkipFunction(F))
         return;
@@ -108,16 +125,23 @@ void collectHeaders(Function &F, SmallVectorImpl<BasicBlock *> &Out)
     for (BasicBlock &BB : F)
     {
         Loop *L = LI.getLoopFor(&BB);
-        if (L && L->getHeader() == &BB)
+        if (!L || L->getHeader() != &BB)
+            continue;
+
+        if (!isInstrumentable(&BB))
         {
-            if (isInstrumentable(&BB))
-                Out.push_back(&BB);
-            else
-                errs() << "  Skipping header " << BB.getName() << " in "
-                       << F.getName()
-                       << ": not safe to instrument (EH pad / no valid "
-                          "insertion point)\n";
+            errs() << "  Skipping header " << BB.getName() << " in "
+                   << F.getName()
+                   << ": not safe to instrument (EH pad / no valid "
+                      "insertion point)\n";
+            continue;
         }
+
+        LoopSite S{&BB, {}};
+        for (BasicBlock *Pred : predecessors(&BB))
+            if (!L->contains(Pred) && !is_contained(S.EntryPreds, Pred))
+                S.EntryPreds.push_back(Pred);
+        Out.push_back(std::move(S));
     }
 }
 
@@ -130,7 +154,7 @@ unsigned countLoopHeaders(Module &M)
     {
         if (!shouldProcessFunction(F))
             continue;
-        SmallVector<BasicBlock *, 8> H;
+        SmallVector<LoopSite, 8> H;
         collectHeaders(F, H);
         N += H.size();
     }
@@ -145,6 +169,34 @@ GlobalVariable *createCounterArray(Module &M, unsigned N)
                               GlobalValue::InternalLinkage,
                               ConstantAggregateZero::get(ArrTy),
                               kCounterArrName);
+}
+
+// ---------------------------------------------------------------------
+// Emit `loop_counters[slot] = 0` on every edge entering the loop.
+//
+// The store goes at the end of each out-of-loop predecessor of the header.
+// If such a predecessor can also branch somewhere other than the loop, the
+// store runs on that path too; that is harmless, because the counter is
+// only read while execution is inside this loop. Doing it this way leaves
+// the CFG untouched, so the pass-1 header count stays valid.
+// ---------------------------------------------------------------------
+void insertCounterReset(const LoopSite &S, GlobalVariable *CounterArr,
+                        unsigned slot)
+{
+    Type *I32Ty = Type::getInt32Ty(CounterArr->getContext());
+    Constant *Idx[] = {ConstantInt::get(I32Ty, 0),
+                       ConstantInt::get(I32Ty, slot)};
+    Constant *SlotPtr = ConstantExpr::getInBoundsGetElementPtr(
+        CounterArr->getValueType(), CounterArr, Idx);
+
+    for (BasicBlock *Pred : S.EntryPreds)
+    {
+        Instruction *Term = Pred->getTerminator();
+        if (!Term)
+            continue;
+        IRBuilder<> B(Term);
+        B.CreateStore(B.getInt32(0), SlotPtr);
+    }
 }
 
 // ---------------------------------------------------------------------
@@ -222,21 +274,26 @@ void insertCounterGuard(BasicBlock *HeaderBB, GlobalVariable *CounterArr,
         Ctx, ConstantAsMetadata::get(ConstantInt::get(I32Ty, id)));
     TrapCall->setMetadata("loop_header_id", MD);
 }
+
 // ---------------------------------------------------------------------
 // Pass 2: instrument every loop header in F (all nesting levels).
+// For each loop: zero its slot on entry, then guard the header.
 // ---------------------------------------------------------------------
 bool processLoop(Function *F, GlobalVariable *CounterArr, unsigned &slot, int &count)
 {
     if (!F || shouldSkipFunction(*F))
         return false;
 
-    // Collect first; insertion doesn't split blocks, but this keeps us
-    // from iterating F's live block list while modifying it.
-    SmallVector<BasicBlock *, 8> Headers;
-    collectHeaders(*F, Headers);
+    // Collect first; neither insertion splits blocks or adds edges, but
+    // this keeps us from iterating F's live block list while modifying it.
+    SmallVector<LoopSite, 8> Sites;
+    collectHeaders(*F, Sites);
 
-    for (BasicBlock *HeaderBB : Headers)
-        insertCounterGuard(HeaderBB, CounterArr, slot++, count);
+    for (const LoopSite &S : Sites)
+    {
+        insertCounterReset(S, CounterArr, slot);
+        insertCounterGuard(S.Header, CounterArr, slot++, count);
+    }
 
-    return !Headers.empty();
+    return !Sites.empty();
 }
