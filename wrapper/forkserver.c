@@ -136,7 +136,7 @@ static void run_forkserver(char *argv0, char *input)
         {
             close(FORKSRV_FD); /* don't hold afl's pipes open */
             close(FORKSRV_FD + 1);
-            __reset_loop_counters();
+            // __reset_loop_counters();
             int rc = target_main(3, args);
             fflush(NULL);
             _exit(rc);

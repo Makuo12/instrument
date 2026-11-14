@@ -194,7 +194,7 @@ static void run_persistent(char *argv0, char *input)
         child = fork();
         if (child == 0)
         {
-            __reset_loop_counters();
+            // __reset_loop_counters();
             /* volatile: must survive the siglongjmp from __wrap_exit */
             volatile int rc = 0;
             int jumped = sigsetjmp(env, 1);
