@@ -190,11 +190,14 @@ void removeBlockInstrumentation(unordered_set<int32_t> &, std::vector<CallInst *
 }
 
 /* ---------------- LOOP GUARDS ----------------
- * Counters are slots in the global @loop_counters array. The guard call's
- * single argument is either a `getelementptr inbounds` instruction or, if
- * IRBuilder constant-folded it, a constant expression. Only the instruction
- * form needs erasing. The array slot itself stays; it's harmless (zeroed by
- * __reset_loop_counters).
+ * Counters are slots in the global @loop_counters array. Each instrumented
+ * loop has two pieces:
+ *   - the guard call in the header (loop_header_id metadata), whose single
+ *     argument is the slot address
+ *   - a `store i32 0, <slot address>` at the end of every block that enters
+ *     the loop from outside (insertCounterReset)
+ * Both are removed here. The stores carry no metadata; they are found as
+ * users of the guard's slot address. The array slot itself stays.
  */
 void removeLoopInstrumentation(unordered_set<int32_t> &, std::vector<CallInst *> &traps)
 {
@@ -202,7 +205,7 @@ void removeLoopInstrumentation(unordered_set<int32_t> &, std::vector<CallInst *>
     {
         StringRef FName = Trap->getFunction()->getName();
 
-        GetElementPtrInst *SlotGEP = nullptr;
+        Value *Slot = nullptr;
         if (Trap->arg_size() != 1)
         {
             errs() << "[deinstr] ERROR: loop guard call in function '" << FName
@@ -211,15 +214,35 @@ void removeLoopInstrumentation(unordered_set<int32_t> &, std::vector<CallInst *>
         }
         else
         {
-            SlotGEP = dyn_cast<GetElementPtrInst>(Trap->getArgOperand(0));
+            Slot = Trap->getArgOperand(0);
         }
 
         // The id bytes, trap and __traps entry all live in one asm blob, so
         // erasing the call removes all of them.
         Trap->eraseFromParent();
 
-        if (SlotGEP && SlotGEP->use_empty())
-            SlotGEP->eraseFromParent();
+        if (!Slot)
+            continue;
+
+        // Entry resets: every `store i32 0` whose destination is this slot.
+        // Collect first, since erasing modifies Slot's use list.
+        std::vector<StoreInst *> Resets;
+        for (User *U : Slot->users())
+        {
+            auto *SI = dyn_cast<StoreInst>(U);
+            if (!SI || SI->getPointerOperand() != Slot)
+                continue;
+            auto *C = dyn_cast<ConstantInt>(SI->getValueOperand());
+            if (C && C->isZero())
+                Resets.push_back(SI);
+        }
+        for (StoreInst *SI : Resets)
+            SI->eraseFromParent();
+
+        // Instruction-form slot address (not constant-folded): erase if dead.
+        if (auto *SlotGEP = dyn_cast<GetElementPtrInst>(Slot))
+            if (SlotGEP->use_empty())
+                SlotGEP->eraseFromParent();
     }
 }
 
