@@ -133,12 +133,51 @@ static bool tryBypassTrapBlock(CallInst *Trap)
     return true;
 }
 
+// `store i32 0, <slot in @loop_counters>` emitted by insertCounterReset.
+static bool isLoopCounterReset(const Instruction &I)
+{
+    auto *SI = dyn_cast<StoreInst>(&I);
+    if (!SI)
+        return false;
+    auto *C = dyn_cast<ConstantInt>(SI->getValueOperand());
+    if (!C || !C->isZero())
+        return false;
+    const auto *GV = dyn_cast<GlobalVariable>(
+        SI->getPointerOperand()->stripInBoundsConstantOffsets());
+    return GV && GV->getName() == "loop_counters";
+}
+
+// True for [trap; reset store(s); br]: an edge block that also enters a
+// live loop. The block has to stay, since it hosts that loop's reset.
+static bool hostsOnlyLoopResets(CallInst *Trap)
+{
+    BasicBlock *BB = Trap->getParent();
+    if (&BB->front() != Trap || BB->size() < 3)
+        return false;
+    for (Instruction &I : *BB)
+    {
+        if (&I == Trap || I.isTerminator())
+            continue;
+        if (!isLoopCounterReset(I))
+            return false;
+    }
+    return true;
+}
+
 static void removeEdgeBlockTraps(std::vector<CallInst *> &traps, const char *kind)
 {
     for (CallInst *Trap : traps)
     {
         if (tryBypassTrapBlock(Trap))
             continue;
+
+        // Edge block that also enters a live loop: keep the block for its
+        // counter reset, drop only the trap. Expected, so no warning.
+        if (hostsOnlyLoopResets(Trap))
+        {
+            Trap->eraseFromParent();
+            continue;
+        }
 
         // Unexpected shape (another pass touched the block?). Don't leave a
         // retired trap armed: drop just the trap and keep the CFG as is.
@@ -497,11 +536,11 @@ int main(int argc, char **argv)
     if (!thresholds.empty())
         applyLoopThresholds(thresholds, metaIds, allLoopCountTraps);
 
+    removeLoopInstrumentation(metaIds, loopCountTraps);
     removeIfEdgeInstrumentation(metaIds, elseArmTraps);
     removeSwitchFallthroughInstrumentation(metaIds, switchEdgeTraps);
     removeInvokeInstrumentation(metaIds, invokeTraps);
     removeBlockInstrumentation(metaIds, blockTraps);
-    removeLoopInstrumentation(metaIds, loopCountTraps);
 
     return writeToFile(*M, outputFile.data());
 }
