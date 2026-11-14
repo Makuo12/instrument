@@ -11,8 +11,8 @@
 #SBATCH --output=./logs/fuzz_seven-%A_%a.log
 #SBATCH --error=./logs/fuzz_seven-%A_%a.log
 #SBATCH --array=1-2
-# Two nodes (array tasks 1 and 2), RUNS=4 runs of each fuzzer per node:
-# 8 runs per fuzzer in total, numbered 1-4 on task 1 and 5-8 on task 2.
+# Two nodes (array tasks 1 and 2), RUNS=2 runs of each fuzzer per node:
+# 4 runs per fuzzer in total, numbered 1-2 on task 1 and 3-4 on task 2.
 # Usage: mkdir -p logs && sbatch fuzz_seven.slurm
 #   short test: FUZZ_SECONDS=900 sbatch --time=00:30:00 fuzz_seven.slurm
 #
@@ -28,26 +28,22 @@
 # Core layout: nodes are 2x AMD EPYC 7702 (2 sockets x 64 cores = 128 cores,
 # no SMT, 257712 MB). Cores come in 4-core clusters sharing one 16 MB L3
 # cache (0-3, 4-7, ...): 32 clusters, 16 per socket (cores 0-63 = socket 0,
-# 64-127 = socket 1). Each node runs 28 instances (4 runs of each of the 7
-# fuzzers), one per cluster, so every run has its own core AND its own L3
-# cache. Cluster 0 (cores 0-3) is left idle: core 0 runs the OS and this
-# script. The fuzzer order rotates each run, and task 2 mirrors task 1, so
-# over both nodes every fuzzer has 4 runs on each socket, all in different
-# clusters.
+# 64-127 = socket 1). Each node runs 14 instances (2 runs of each of the 7
+# fuzzers), one per cluster with idle clusters in between, so every run has
+# its own core AND its own L3 cache. Cluster 0 (cores 0-3) is left idle:
+# core 0 runs the OS and this script. The fuzzer order rotates each run, and
+# task 2 mirrors task 1, so over both nodes every fuzzer has 2 runs on each
+# socket, all in different clusters.
 #
 #          aflpp_no aflpp aflpp_persist forkserver deforkserver single de_single
 #   task 1 (first node):
-#   run1:          5     9            13         17           21     25        29
-#   run2:         61    33            37         41           49     53        57
-#   run3:         89    93            65         69           73     77        81
-#   run4:        113   117           121         97          101    105       109
+#   run1:          5    13            21         29           37     49        57
+#   run2:        117    65            73         81           93    101       109
 #   task 2 (second node, mirrored):
-#   run5:        121   117           113        109          105    101        97
-#   run6:         65    93            89         81           77     73        69
-#   run7:         37    33            61         57           53     49        41
-#   run8:         13     9             5         29           25     21        17
+#   run3:        117   109           101         93           81     73        65
+#   run4:          5    57            49         37           29     21        13
 set -uo pipefail
-RUNS=4                                             # runs of each fuzzer per node (x2 nodes)
+RUNS=2                                             # runs of each fuzzer per node (x2 nodes = 4 total)
 FUZZERS=(aflpp_no aflpp aflpp_persist forkserver deforkserver single de_single)
 CLUSTER=4                                          # cores per L3 cluster (EPYC 7702)
 FUZZ_SECONDS="${FUZZ_SECONDS:-$((24*60*60))}"      # default 24 hours
