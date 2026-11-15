@@ -1,5 +1,7 @@
 #define _GNU_SOURCE
 #include "shared.h"
+#include <signal.h>
+#include <sys/ucontext.h>
 
 /* ------------------------------------------------------------------ */
 /* Shared state                                                       */
@@ -16,6 +18,16 @@ static int oracle_loop_threshold_fd = -1;
 
 #define DEFAULT_LOG_PATH "./output/trap_handler.log"
 static char log_path[4096] = DEFAULT_LOG_PATH;
+
+#if defined(__linux__)
+#define UC_PC(uc) ((uc)->uc_mcontext.gregs[REG_RIP])
+#elif defined(__APPLE__) && defined(__x86_64__)
+#define UC_PC(uc) ((uc)->uc_mcontext->__ss.__rip)
+#elif defined(__APPLE__) && defined(__aarch64__)
+#define UC_PC(uc) ((uc)->uc_mcontext->__ss.__pc)
+#else
+#error "unsupported platform"
+#endif
 
 /* ------------------------------------------------------------------ */
 /* Setup                                                              */
@@ -214,6 +226,108 @@ void record_hit(int32_t idx, uint32_t val, int is_loop)
         trace_bits[3]++; /* new or higher loop bucket */
     if (old == 0 && is_loop)
         trace_bits[1]++; /* loop header hit for the first time */
+}
+
+/* ------------------------------------------------------------------ */
+/* SIGTRAP handler                                                    */
+/* ------------------------------------------------------------------ */
+
+void trap_handler(int sig, siginfo_t *info, void *ctx)
+{
+    (void)sig;
+    (void)info;
+    ucontext_t *uc = (ucontext_t *)ctx;
+    uintptr_t rip = (uintptr_t)UC_PC(uc);
+    uintptr_t addr = rip - 1;
+
+    if (addr < 0x400000)
+    {
+        sig_log("addr underflow, base address assumption wrong: ", addr);
+        abort();
+    }
+
+    uintptr_t resume_addr = 0;
+    unsigned char *trap = (unsigned char *)addr;
+    int32_t value = 0, new_value = 0, index_block = 0;
+    int32_t bucket_value = 0;
+    // Loop-counter layout:  0xcc 0x90 0x90 0x90 0x90 id0 id1 id2 id3   (9 bytes)
+    // Edge-counter layout:  0xcc id0 id1 id2 id3                       (5 bytes)
+    if (*trap == 0xcc && trap[1] == 0x90 && trap[2] == 0x90 && trap[3] == 0x90 &&
+        trap[4] == 0x90)
+    {
+        uintptr_t cmp_addr = addr - 7;
+        uintptr_t num_addr = cmp_addr + 1;
+        memcpy(&value, (void *)num_addr, sizeof(value));
+        if (value <= 1)
+            new_value = 4;
+        else if (value < LOOP_START_ADD)
+            new_value = value + BUCKET_SMALL_INC;
+        else
+            new_value = value + ADD_INC;
+
+        memcpy(&index_block, (void *)(addr + 5), sizeof(index_block));
+        if (new_value >= MAX_LOOP)
+        {
+            unsigned char *cmp = (unsigned char *)(addr - 7);
+
+            int layout_ok = cmp[0] == 0x3d &&                                      // cmp eax, imm32
+                             cmp[5] == 0x7e &&                                      // jle rel8
+                             cmp[16] == 0x83 && cmp[17] == 0xc0 && cmp[18] == 0x01; // addl $1,%eax
+
+            if (layout_ok)
+            {
+                memset(cmp, 0x90, 19);   // cmp(5) + jle(2) + trap/nops/id(9) + addl(3)
+                resume_addr = addr + 12; // the store
+            }
+            else
+            {
+                sig_log("unexpected layout, nopping trap only, addr=", addr);
+                memset(trap, 0x90, 9);  // old behavior
+                resume_addr = addr + 9; // the addl at 1:
+            }
+
+            meta_data_dump(index_block, (uintptr_t)trap);
+        }
+        else
+        {
+            memcpy((void *)num_addr, &new_value, sizeof(new_value));
+            resume_addr = cmp_addr;
+            loop_threshold_write(index_block, new_value, (uintptr_t)trap);
+        }
+
+        if (new_value <= LOOP_START_ADD)
+            bucket_value = new_value / 4;
+        else
+            bucket_value = 5 + ((new_value / 20) - 1);
+
+        record_hit(index_block, (uint32_t)bucket_value + 1, 1);
+    }
+    else if (*trap == 0xcc)
+    {
+        memcpy(&index_block, (void *)(addr + 1), sizeof(index_block));
+        memset(trap, 0x90, 5);
+        resume_addr = addr + 5;
+        record_hit(index_block, 1, 0);
+        meta_data_dump(index_block, (uintptr_t)trap);
+    }
+    else
+    {
+        sig_log("failed at addr=", addr);
+        sig_log("            offset=", addr - 0x400000);
+        abort();
+    }
+
+    UC_PC(uc) = resume_addr;
+}
+
+void setup_signal(void)
+{
+    struct sigaction sa;
+    memset(&sa, 0, sizeof(sa));
+    sigemptyset(&sa.sa_mask);
+    sa.sa_sigaction = trap_handler;
+    sa.sa_flags = SA_SIGINFO | SA_NODEFER;
+    sigaction(SIGTRAP, &sa, NULL);
 }
 
 /* ------------------------------------------------------------------ */

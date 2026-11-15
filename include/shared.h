@@ -66,5 +66,6 @@ void sig_log(const char *msg, uintptr_t val); /* async-signal-safe */
 void meta_data_dump(int32_t meta_id, uintptr_t addr);
 void loop_threshold_write(int32_t meta_id, int32_t cmp_value, uintptr_t addr);
 void record_hit(int32_t idx, uint32_t val, int is_loop);
+void setup_signal(void);
 
 #endif /* SHARED_H_ */
