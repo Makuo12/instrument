@@ -395,18 +395,15 @@ CallInst *updateLoopCounterThreshold(CallInst *Trap, int32_t id, int32_t newThre
         return nullptr;
     }
 
-    // Same function type, constraints and flags; only the string changes.
     InlineAsm *NewIA = InlineAsm::get(
         OldIA->getFunctionType(), AsmStr, OldIA->getConstraintString(),
         OldIA->hasSideEffects(), OldIA->isAlignStack(),
         OldIA->getDialect(), OldIA->canThrow());
 
-    IRBuilder<> Builder(Trap);
-    CallInst *NewCall = Builder.CreateCall(NewIA, {Trap->getArgOperand(0)});
-    NewCall->copyMetadata(*Trap); // loop_header_id, debug loc, ...
-
-    Trap->eraseFromParent(); // void call, no uses to replace
-    return NewCall;
+    // Swap the asm on the existing call instead of creating a new call,
+    // so the elementtype(i32) attribute and metadata are kept.
+    Trap->setCalledOperand(NewIA);
+    return Trap;
 }
 
 void applyLoopThresholds(unordered_map<int32_t, int32_t> &thresholds,
