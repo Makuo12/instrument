@@ -241,12 +241,12 @@ void insertCounterGuard(BasicBlock *HeaderBB, GlobalVariable *CounterArr,
     // other trap site, just under a different label number since "1"
     // was taken here.
     std::string AsmStr =
-        "movl ($0), %eax\n\t"
+        "movl $0, %eax\n\t" // was: movl ($0), %eax
         ".byte 0x3d, 0x01, 0x00, 0x00, 0x00\n\t"
         "jle 1f\n\t"
         "2:\n\t"
-        ".byte 0xcc\n\t"                   // trap byte
-        ".byte 0x90, 0x90, 0x90, 0x90\n\t" // marker: loop vs edge
+        ".byte 0xcc\n\t"
+        ".byte 0x90, 0x90, 0x90, 0x90\n\t"
         ".byte " +
         std::to_string(b0) + ", " + std::to_string(b1) + ", " +
         std::to_string(b2) + ", " + std::to_string(b3) + "\n\t" +
@@ -256,20 +256,24 @@ void insertCounterGuard(BasicBlock *HeaderBB, GlobalVariable *CounterArr,
         ".popsection\n\t"
         "1:\n\t"
         "addl $$1, %eax\n\t"
-        "movl %eax, ($0)\n\t";
+        "movl %eax, $0\n\t"; // was: movl %eax, ($0)
 
     InlineAsm *IA = InlineAsm::get(
         AsmFTy, AsmStr,
-        /*Constraints=*/"r,~{eax},~{cc},~{memory}",
+        /*Constraints=*/"*m,~{eax},~{flags},~{memory}", // was: r,~{eax},~{cc},~{memory}
         /*hasSideEffects=*/true);
 
-    // &loop_counters[slot]
     Value *SlotPtr = Builder.CreateInBoundsGEP(
         CounterArr->getValueType(), CounterArr,
         {ConstantInt::get(I32Ty, 0), ConstantInt::get(I32Ty, slot)},
         "loop.ctr");
 
     CallInst *TrapCall = Builder.CreateCall(IA, {SlotPtr});
+    // Required for an indirect (*m) operand with opaque pointers: tells LLVM
+    // the type of the memory the asm accesses. Without it the IR verifier
+    // rejects the call.
+    TrapCall->addParamAttr(
+        0, Attribute::get(Ctx, Attribute::ElementType, I32Ty));
     MDNode *MD = MDNode::get(
         Ctx, ConstantAsMetadata::get(ConstantInt::get(I32Ty, id)));
     TrapCall->setMetadata("loop_header_id", MD);

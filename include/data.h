@@ -23,7 +23,7 @@ typedef struct
     int32_t is_edge_count;
 } Trace;
 
-#define MAX_LOOP 300
+#define MAX_LOOP 400
 
 typedef enum
 {

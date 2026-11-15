@@ -103,8 +103,24 @@ void trap_handler(int sig, siginfo_t *info, void *ctx)
         memcpy(&index_block, (void *)(addr + 5), sizeof(index_block));
         if (new_value >= MAX_LOOP)
         {
-            memset(trap, 0x90, 9);
-            resume_addr = addr + 9;
+            unsigned char *cmp = (unsigned char *)(addr - 7);
+
+            int layout_ok = cmp[0] == 0x3d &&                                      // cmp eax, imm32
+                             cmp[5] == 0x7e &&                                      // jle rel8
+                             cmp[16] == 0x83 && cmp[17] == 0xc0 && cmp[18] == 0x01; // addl $1,%eax
+
+            if (layout_ok)
+            {
+                memset(cmp, 0x90, 19);   // cmp(5) + jle(2) + trap/nops/id(9) + addl(3)
+                resume_addr = addr + 12; // the store
+            }
+            else
+            {
+                sig_log("unexpected layout, nopping trap only, addr=", addr);
+                memset(trap, 0x90, 9);  // old behavior
+                resume_addr = addr + 9; // the addl at 1:
+            }
+
             meta_data_dump(index_block, (uintptr_t)trap);
         }
         else
