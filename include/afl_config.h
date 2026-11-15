@@ -46,7 +46,7 @@
    time, which is why this is guarded. */
 
 #if defined(__APPLE__) && !defined(USEMMAP)
-  #define USEMMAP 1
+#define USEMMAP 1
 #endif
 
 /******************************************************
@@ -86,15 +86,15 @@
 #define DEFAULT_PERMISSION 0600
 
 #ifdef __APPLE__
-  #include <TargetConditionals.h>
-  #if TARGET_OS_IOS
-    #undef DEFAULT_PERMISSION
-    #define DEFAULT_PERMISSION 0666
-  #endif
+#include <TargetConditionals.h>
+#if TARGET_OS_IOS
+#undef DEFAULT_PERMISSION
+#define DEFAULT_PERMISSION 0666
+#endif
 #endif
 #ifdef __ANDROID__
-  #undef DEFAULT_PERMISSION
-  #define DEFAULT_PERMISSION 0666
+#undef DEFAULT_PERMISSION
+#define DEFAULT_PERMISSION 0666
 #endif
 
 /* SkipDet's global configuration */
@@ -162,10 +162,10 @@
 #define USE_COLOR
 
 #ifdef USE_COLOR
-  /* Comment in to always enable terminal colors */
-  /* Comment out to enable runtime controlled terminal colors via AFL_NO_COLOR
-   */
-  #define ALWAYS_COLORED 1
+/* Comment in to always enable terminal colors */
+/* Comment out to enable runtime controlled terminal colors via AFL_NO_COLOR
+ */
+#define ALWAYS_COLORED 1
 #endif
 
 /* StatsD config
@@ -184,7 +184,7 @@
 /* Comment out to disable fancy boxes and use poor man's 7-bit UI: */
 
 #ifndef DISABLE_FANCY
-  #define FANCY_BOXES
+#define FANCY_BOXES
 #endif
 
 /* Default timeout for fuzzed code (milliseconds). This is the upper bound,
@@ -202,14 +202,14 @@
    time: */
 
 #ifndef TMOUT_PROBE_INTERVAL
-  #define TMOUT_PROBE_INTERVAL 60000U
+#define TMOUT_PROBE_INTERVAL 60000U
 #endif
 
 /* 64bit arch MACRO */
 #if (defined(__x86_64__) || defined(__arm64__) || defined(__aarch64__) ||    \
      (defined(__riscv) && __riscv_xlen == 64) || defined(__powerpc64le__) || \
      defined(__s390x__) || defined(__loongarch64))
-  #define WORD_SIZE_64 1
+#define WORD_SIZE_64 1
 #endif
 
 /* Default memory limit for child process (MB) 0 = disabled : */
@@ -284,9 +284,9 @@
 /* Probabilities of skipping non-favored entries in the queue, expressed as
    percentages: */
 
-#define SKIP_TO_NEW_PROB 99     /* ...when there are new, pending favorites */
-#define SKIP_NFAV_OLD_PROB 95   /* ...no new favs, cur entry already fuzzed */
-#define SKIP_NFAV_NEW_PROB 75   /* ...no new favs, cur entry not fuzzed yet */
+#define SKIP_TO_NEW_PROB 99   /* ...when there are new, pending favorites */
+#define SKIP_NFAV_OLD_PROB 95 /* ...no new favs, cur entry already fuzzed */
+#define SKIP_NFAV_NEW_PROB 75 /* ...no new favs, cur entry not fuzzed yet */
 
 /* Splicing cycle count: */
 
@@ -381,43 +381,43 @@
 
 /* List of interesting values to use in fuzzing. */
 
-#define INTERESTING_8                                    \
-  -128,    /* Overflow signed 8-bit when decremented  */ \
-      -1,  /*                                         */ \
-      0,   /*                                         */ \
-      1,   /*                                         */ \
-      16,  /* One-off with common buffer size         */ \
-      32,  /* One-off with common buffer size         */ \
-      64,  /* One-off with common buffer size         */ \
-      100, /* One-off with common buffer size         */ \
-      127                        /* Overflow signed 8-bit when incremented  */
+#define INTERESTING_8                                     \
+   -128,    /* Overflow signed 8-bit when decremented  */ \
+       -1,  /*                                         */ \
+       0,   /*                                         */ \
+       1,   /*                                         */ \
+       16,  /* One-off with common buffer size         */ \
+       32,  /* One-off with common buffer size         */ \
+       64,  /* One-off with common buffer size         */ \
+       100, /* One-off with common buffer size         */ \
+       127  /* Overflow signed 8-bit when incremented  */
 
 #define INTERESTING_8_LEN 9
 
-#define INTERESTING_16                                    \
-  -32768,   /* Overflow signed 16-bit when decremented */ \
-      -129, /* Overflow signed 8-bit                   */ \
-      128,  /* Overflow signed 8-bit                   */ \
-      255,  /* Overflow unsig 8-bit when incremented   */ \
-      256,  /* Overflow unsig 8-bit                    */ \
-      512,  /* One-off with common buffer size         */ \
-      1000, /* One-off with common buffer size         */ \
-      1024, /* One-off with common buffer size         */ \
-      4096, /* One-off with common buffer size         */ \
-      32767                      /* Overflow signed 16-bit when incremented */
+#define INTERESTING_16                                     \
+   -32768,   /* Overflow signed 16-bit when decremented */ \
+       -129, /* Overflow signed 8-bit                   */ \
+       128,  /* Overflow signed 8-bit                   */ \
+       255,  /* Overflow unsig 8-bit when incremented   */ \
+       256,  /* Overflow unsig 8-bit                    */ \
+       512,  /* One-off with common buffer size         */ \
+       1000, /* One-off with common buffer size         */ \
+       1024, /* One-off with common buffer size         */ \
+       4096, /* One-off with common buffer size         */ \
+       32767 /* Overflow signed 16-bit when incremented */
 
 #define INTERESTING_16_LEN 10
 
-#define INTERESTING_32                                          \
-  -2147483648LL,  /* Overflow signed 32-bit when decremented */ \
-      -100663046, /* Large negative number (endian-agnostic) */ \
-      -32769,     /* Overflow signed 16-bit                  */ \
-      32768,      /* Overflow signed 16-bit                  */ \
-      65535,      /* Overflow unsig 16-bit when incremented  */ \
-      65536,      /* Overflow unsig 16 bit                   */ \
-      100663045,  /* Large positive number (endian-agnostic) */ \
-      2139095040, /* float infinite                          */ \
-      2147483647                 /* Overflow signed 32-bit when incremented */
+#define INTERESTING_32                                           \
+   -2147483648LL,  /* Overflow signed 32-bit when decremented */ \
+       -100663046, /* Large negative number (endian-agnostic) */ \
+       -32769,     /* Overflow signed 16-bit                  */ \
+       32768,      /* Overflow signed 16-bit                  */ \
+       65535,      /* Overflow unsig 16-bit when incremented  */ \
+       65536,      /* Overflow unsig 16 bit                   */ \
+       100663045,  /* Large positive number (endian-agnostic) */ \
+       2139095040, /* float infinite                          */ \
+       2147483647  /* Overflow signed 32-bit when incremented */
 
 #define INTERESTING_32_LEN 9
 
@@ -545,29 +545,33 @@ We add 4 byte for one u32 length field. */
 
 #define MAP_SIZE (1U << MAP_SIZE_POW2)
 #if MAP_SIZE <= 2097152
-  #define MAP_INITIAL_SIZE (2 << 20)  // = 2097152
+#define MAP_INITIAL_SIZE (2 << 20) // = 2097152
 #else
-  #define MAP_INITIAL_SIZE MAP_SIZE
+#define MAP_INITIAL_SIZE MAP_SIZE
 #endif
 
 /* Env var carrying the SysV id of the harness-owned virgin map. */
 #ifndef SHM_ID
-  #define SHM_ID "__AFL_TRAP_VIRGIN_SHM_ID"
+#define SHM_ID "__AFL_TRAP_VIRGIN_SHM_ID"
 #endif
 #define TRAP_SHM_ENV_VAR SHM_ID
 
 /* u32 entries in the virgin map (= trap id space). The harness checks ids
    against MAP_SIZE, so keep both equal. */
 #ifndef TRAP_VIRGIN_WORDS
-  #define TRAP_VIRGIN_WORDS MAP_SIZE
+#define TRAP_VIRGIN_WORDS MAP_SIZE
 #endif
 
 /* u32 words of the trace map the harness writes; only [0] and [3] used. */
 #ifndef MAP_SIZE_TRACE
-  #define MAP_SIZE_TRACE 4
+#define MAP_SIZE_TRACE 4
 #endif
+
 #define TRAP_NEW_EDGE_IDX 0
 #define TRAP_NEW_LOOP_IDX 3
+#define TRAP_NEW_LOOP_TOTAL_IDX 4 // this holds both loop and edge counts
+
+#define TRAP_NEW_LOOPHDR_IDX 1 /* loop header hit for the first time */
 
 /* IJON max tracking map configuration */
 
@@ -578,7 +582,7 @@ We add 4 byte for one u32 length field. */
 #define MAP_SIZE_IJON_MAP 65536
 
 /* IJON map footprint in bytes (64-bit values for legacy compatibility) */
-#define MAP_SIZE_IJON_BYTES (MAP_SIZE_IJON_ENTRIES * sizeof(u64))  // = 4096
+#define MAP_SIZE_IJON_BYTES (MAP_SIZE_IJON_ENTRIES * sizeof(u64)) // = 4096
 
 /* Bug-pass map. Holds u32 slots; runtime keeps the max value seen per slot
    (like IJON). Layout: appended after the IJON region in __afl_area_ptr. */
@@ -589,12 +593,12 @@ We add 4 byte for one u32 length field. */
    1 u16 per 64-byte granule covering 16 GB of tracked address space.
    The u16 width caps MAP_SIZE_ALLOCRECORDS at 65535.  mmap'd
    MAP_NORESERVE so physical pages are lazy. */
-#define MAP_SIZE_ALLOCSHADOW_GRANULE_LOG2 6                     /* 64 bytes */
-#define MAP_SIZE_ALLOCSHADOW_RANGE (1ULL << 34)                    /* 16 GB */
+#define MAP_SIZE_ALLOCSHADOW_GRANULE_LOG2 6     /* 64 bytes */
+#define MAP_SIZE_ALLOCSHADOW_RANGE (1ULL << 34) /* 16 GB */
 #define MAP_SIZE_ALLOCSHADOW_GRANULES \
-  (MAP_SIZE_ALLOCSHADOW_RANGE >> MAP_SIZE_ALLOCSHADOW_GRANULE_LOG2)
+   (MAP_SIZE_ALLOCSHADOW_RANGE >> MAP_SIZE_ALLOCSHADOW_GRANULE_LOG2)
 #define MAP_SIZE_ALLOCSHADOW_BYTES \
-  (MAP_SIZE_ALLOCSHADOW_GRANULES * sizeof(u16))                   /* 512 MB */
+   (MAP_SIZE_ALLOCSHADOW_GRANULES * sizeof(u16)) /* 512 MB */
 
 /* Live allocation records. Index 0 is reserved for "untracked"; 1..N-1
    correspond to active allocations. Coupled to the u16 shadow byte
@@ -618,8 +622,6 @@ We add 4 byte for one u32 length field. */
 /* Enable NeverZero counters in QEMU mode */
 
 #define AFL_QEMU_NOT_ZERO
-
-#define TRAP_NEW_LOOPHDR_IDX 1 /* loop header hit for the first time */
 
 /* Trap CULL */
 /* Favored-set culling (cull_queue_trap): cutoff = mean + K * sd of
@@ -694,5 +696,4 @@ We add 4 byte for one u32 length field. */
 
 #define AFL_TXT_MIN_PERCENT 99
 
-#endif                                                  /* ! _HAVE_CONFIG_H */
-
+#endif /* ! _HAVE_CONFIG_H */
