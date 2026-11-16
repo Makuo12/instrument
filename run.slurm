@@ -7,7 +7,6 @@
 #SBATCH --nodes=1
 #SBATCH --exclusive
 #SBATCH --mem=0
-#SBATCH --exclude=tc-hm[001-008]
 #SBATCH --output=./logs/fuzz_seven-%A_%a.log
 #SBATCH --error=./logs/fuzz_seven-%A_%a.log
 #SBATCH --array=1-2
