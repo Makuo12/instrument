@@ -3,8 +3,7 @@
 #SBATCH --partition=normal_q
 #SBATCH --account=fuzzing
 #SBATCH --time=25:30:00
-#SBATCH --constraint=avx512
-#SBATCH --exclude=owl[161-168]
+#SBATCH --constraint=amd
 #SBATCH --nodes=1
 #SBATCH --exclusive
 #SBATCH --mem=0
