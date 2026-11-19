@@ -7,11 +7,9 @@
 #SBATCH --nodes=1
 #SBATCH --exclusive
 #SBATCH --mem=0
-#SBATCH --output=./logs/fuzz_owl-%A_%a.log
-#SBATCH --error=./logs/fuzz_owl-%A_%a.log
-#SBATCH --array=1-4
-# Owl cluster. Four nodes (array tasks 1-4), one run of each fuzzer per node:
-# 4 runs per fuzzer in total, run N on array task N.
+#SBATCH --output=./logs/fuzz_owl-%j.log
+#SBATCH --error=./logs/fuzz_owl-%j.log
+# Owl cluster. One node, one run of each fuzzer (7 runs in total).
 # Usage: mkdir -p logs && sbatch fuzz_owl.slurm
 #   short test: FUZZ_SECONDS=900 sbatch --time=00:30:00 fuzz_owl.slurm
 #
@@ -33,18 +31,14 @@
 # each, and each chiplet's 6 cores share one 32 MB L3 cache (0-5, 6-11, ...,
 # confirmed on owl041): 16 groups, 8 per socket (cores 0-47 = socket 0,
 # 48-95 = socket 1). Group 0 (cores 0-5) is left idle: core 0 runs the OS
-# and this script. Each node runs 7 instances (one of each fuzzer) on every
+# and this script. The node runs 7 instances (one of each fuzzer) on every
 # other group, so every run has its own core AND its own L3 cache, with an
-# idle group between neighbours. Even array tasks mirror the layout, so each
-# fuzzer gets 2 runs on each socket and 2 different L3 groups over the 4 nodes.
+# idle group between neighbours.
 #
 #          aflpp_no aflpp aflpp_persist forkserver deforkserver single de_single
-#   run1 (task 1):   7    19            31         43           55     67        79
-#   run2 (task 2):  85    73            61         49           37     25        13
-#   run3 (task 3):   7    19            31         43           55     67        79
-#   run4 (task 4):  85    73            61         49           37     25        13
+#   run1:      7     19        31           43          55        67       79
 set -uo pipefail
-RUNS=1                                             # runs of each fuzzer per node (x4 nodes)
+RUNS=1                                             # runs of each fuzzer on this node
 FUZZERS=(aflpp_no aflpp aflpp_persist forkserver deforkserver single de_single)
 CLUSTER=6                                          # cores per L3 group (EPYC 9454: 6 per chiplet)
 EXPECT_CORES=96
@@ -52,10 +46,8 @@ EXPECT_MEM=773608                                  # MB, standard owl[001-160] n
 FUZZ_SECONDS="${FUZZ_SECONDS:-$((24*60*60))}"      # default 24 hours
 tmp_base="${TMPDIR:-/tmp}"
 tmpfs_base="${TMPFS:-/tmp}"
-# Job id shared by all array tasks, and run-number offset so tasks don't reuse numbers
-JOB="${SLURM_ARRAY_JOB_ID:-${SLURM_JOB_ID:-0}}"
-TASK="${SLURM_ARRAY_TASK_ID:-1}"
-RUN_OFFSET=$(( RUNS * (TASK - 1) ))
+JOB="${SLURM_JOB_ID:-0}"
+RUN_OFFSET=0
 module load GCCcore/14.3.0 LLVM/20.1.8-GCCcore-14.3.0
 mkdir -p ./logs "$HOME/afl_build/results"
 echo "node=$(hostname -s) cpu=$(lscpu | grep 'Model name' | sed 's/.*: *//')"
@@ -82,8 +74,8 @@ if [ "$SOCK_CPU48" != "1" ]; then
     echo "WARNING: cores 48-95 are not socket 1; runs may not be split evenly" >&2
 fi
 
-echo "node=$(hostname -s) cores=$CORES RealMemory=${REALMEM}MB job=${JOB} task=${TASK} l3_cpu9=$L3_CPU9 socket_cpu48=$SOCK_CPU48" \
-    > "$HOME/afl_build/results/node_${JOB}_${TASK}.txt"
+echo "node=$(hostname -s) cores=$CORES RealMemory=${REALMEM}MB job=${JOB} l3_cpu9=$L3_CPU9 socket_cpu48=$SOCK_CPU48" \
+    > "$HOME/afl_build/results/node_${JOB}.txt"
 
 # One run per L3 group, group 0 excluded: need TOTAL <= NCLUSTERS - 1.
 TOTAL=$(( RUNS * ${#FUZZERS[@]} ))
@@ -286,9 +278,6 @@ run_one() {
 # spreading the 7 runs evenly over groups 1..15 (group 0 stays idle); the run
 # uses core 1 of its group. With 7 runs that is groups 1,3,5,7 on socket 0
 # and 9,11,13 on socket 1.
-# Even array tasks mirror the layout (group g -> NCLUSTERS-1-g): a fuzzer on
-# socket 0 in odd tasks is on socket 1 in even tasks and vice versa, so over
-# the 4 nodes every fuzzer gets 2 runs on each socket.
 NF=${#FUZZERS[@]}
 PIDS=()
 for r in $(seq 1 "$RUNS"); do
@@ -296,9 +285,6 @@ for r in $(seq 1 "$RUNS"); do
         f="${FUZZERS[$i]}"
         slot=$(( (r - 1) * NF + i ))
         cluster=$(( 1 + slot * (NCLUSTERS - 1) / TOTAL ))
-        if [ $(( TASK % 2 )) -eq 0 ]; then
-            cluster=$(( NCLUSTERS - 1 - cluster ))
-        fi
         core=$(( CLUSTER * cluster + 1 ))
         run_one "$f" "$r" "$core" > "./logs/${f}_${JOB}_run$(( RUN_OFFSET + r )).log" 2>&1 &
         PIDS+=($!)
