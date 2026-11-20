@@ -6,6 +6,8 @@
 #SBATCH --constraint=amd
 #SBATCH --nodes=1
 #SBATCH --exclusive
+#SBATCH --constraint=avx512
+#SBATCH --exclude=owl[161-168]
 #SBATCH --mem=0
 #SBATCH --output=./logs/fuzz_owl-%j.log
 #SBATCH --error=./logs/fuzz_owl-%j.log
