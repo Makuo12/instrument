@@ -29,7 +29,7 @@ static volatile const char *persist_sig __attribute__((used)) = PERSIST_SIG;
 sigjmp_buf env;
 
 extern int target_main(int argc, char **argv);
-extern void __reset_loop_counters(void);
+// extern void __reset_loop_counters(void);
 extern void __real__exit(int) __attribute__((noreturn));
 
 /* The target's exit()/_exit()/_Exit() return to the persistent loop. */
@@ -152,7 +152,7 @@ static void run_persistent(char *argv0, char *input)
                     if (sig == 0)
                     {
                         optind = 0; /* glibc: also reinitializes getopt's internal state */
-                        __reset_loop_counters();
+                        // __reset_loop_counters();
                         int rc = target_main(3, args);
                         (void)rc;
                     }

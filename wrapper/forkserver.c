@@ -7,7 +7,7 @@
 
 
 extern int target_main(int argc, char **argv);
-extern void __reset_loop_counters(void);
+// extern void __reset_loop_counters(void);
 
 /* exit() is not wrapped in the fork-server build, so a normal exit is fine. */
 void fatal_exit(int code)
