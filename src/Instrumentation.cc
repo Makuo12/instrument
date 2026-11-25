@@ -1,4 +1,3 @@
-#include "PCTablePass.h"
 #include "Edge.h"
 #include <fstream>
 #include "llvm/ADT/StringSet.h"
@@ -39,7 +38,6 @@ void processBlocks(Module &M, SmallPtrSet<BasicBlock *, 16> &seen) {
   for (Function &F : M) {
     if (!shouldProcessFunction(F)) continue;
     if (CounterArr) processLoop(&F, CounterArr, slot, wholeCount);
-    // Handle PCTable
   }
   assert(slot == N && "loop count and loop instrumentation disagree");
   errs() << "meta_id count" << " " << wholeCount << "\n";
