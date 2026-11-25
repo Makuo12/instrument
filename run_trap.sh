@@ -248,6 +248,12 @@ run_one() {
 
         export LOG_FILE="$OUTROOT/fuzzer_log_file"  # trap runtime log, ends up in the tarball
 
+        # Trap mode: the in-process build runs only trap targets. A tree that
+        # still gates trap mode on AFL_TRAP_MODE needs it set (without it,
+        # afl-fuzz treats the target as a normal AFL++ target and stops with
+        # "No instrumentation detected"); the trap-only build ignores it.
+        export AFL_TRAP_MODE=1
+
         # The target's own arguments: @@ = the in-memory input file.
         export FUZZBIOSIS_TARGET_ARGS="@@ /dev/null"
 
