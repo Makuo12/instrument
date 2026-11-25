@@ -20,8 +20,8 @@
 #                       + track.o (closure runtime) --> libtarget.a
 #   libtarget.a --[make afl-fuzz in the patched AFL++]--> afl-fuzz
 #
-# $wrap is the instrumentation dir (passes, wrapper/, src/, targets/);
-# $AFLPP is the patched AFL++ checkout, by default the sibling
+# $wrap is the instrumentation dir (passes, wrapper/, src/, targets/,
+# fuzzbiosis-archive.sh); $AFLPP is the patched AFL++ checkout, by default the sibling
 # $wrap/../AFLplusplus (the run scripts expect it there too).
 # The run scripts copy $wrap/output: de-instrumentation rebuilds from it.
 #
@@ -58,13 +58,16 @@ else
     fi
 fi
 
-# The patched AFL++ checkout: afl-fuzz, its GNUmakefile, fuzzbiosis-archive.sh.
+# The patched AFL++ checkout: afl-fuzz and its GNUmakefile.
 AFLPP="${AFLPP:-$wrap/../AFLplusplus}"
 AFLPP="$(cd "$AFLPP" 2>/dev/null && pwd)" \
     || { echo "ERROR: patched AFL++ checkout not found (set AFLPP)" >&2; exit 1; }
-for f in GNUmakefile fuzzbiosis-archive.sh src/afl-inproc.c src/afl-fuzz-restart.c; do
+for f in GNUmakefile src/afl-inproc.c src/afl-fuzz-restart.c; do
     [ -e "$AFLPP/$f" ] || { echo "ERROR: $AFLPP/$f missing" >&2; exit 1; }
 done
+# The archive tool lives in the instrumentation dir.
+[ -x "$wrap/fuzzbiosis-archive.sh" ] \
+    || { echo "ERROR: $wrap/fuzzbiosis-archive.sh missing or not executable" >&2; exit 1; }
 
 # Image base for the non-PIE link. The trap handler aborts on addresses
 # below 0x400000, so this must be at least that.
@@ -218,7 +221,7 @@ echo "Compiling the instrumented IR"
 # object, every symbol hidden except the entry points.                #
 # ------------------------------------------------------------------ #
 echo "Building libtarget.a"
-"$AFLPP/fuzzbiosis-archive.sh" -o "$OUT/libtarget.a" \
+"$wrap/fuzzbiosis-archive.sh" -o "$OUT/libtarget.a" \
     "$OUT/fuzzbiosis_target.o" "$OUT/fuzzbiosis.o" "$OUT/track.o"
 
 # ------------------------------------------------------------------ #

@@ -127,9 +127,11 @@ if [ "$NEEDS_FB" = 1 ]; then
     d="$(cd "$AFLPP" 2>/dev/null && pwd)" || { echo "Missing AFL++ checkout: $AFLPP" >&2; exit 1; }
     AFLPP="$d"
     FB_FUZZ_BIN="$AFLPP/afl-fuzz"
-    for f in afl-fuzz afl-fuzz-relink.sh fuzzbiosis-archive.sh; do
-        [ -x "$AFLPP/$f" ] || { echo "Missing $AFLPP/$f (build.sh builds afl-fuzz there)" >&2; exit 1; }
+    for f in afl-fuzz afl-fuzz-relink.sh; do
+        [ -x "$AFLPP/$f" ] || { echo "Missing $AFLPP/$f (build.slurm builds afl-fuzz there)" >&2; exit 1; }
     done
+    [ -x "$WRAP/fuzzbiosis-archive.sh" ] \
+        || { echo "Missing $WRAP/fuzzbiosis-archive.sh" >&2; exit 1; }
     # De-instrumentation rebuilds need the same clang as the build.
     command -v llvm-config >/dev/null \
         || { echo "llvm-config not found (needed for de-instrumentation rebuilds)" >&2; exit 1; }
@@ -232,9 +234,10 @@ run_one() {
 
         # Per-run copy of afl-fuzz: de-instrumentation relinks afl-fuzz over
         # its own file and re-executes it, so runs must never share one.
-        # The two scripts it runs are looked up next to it.
+        # The two scripts it runs are looked up next to it: the relink
+        # script from the AFL++ checkout, the archive tool from $WRAP.
         cp "$AFLPP/afl-fuzz" "$AFLPP/afl-fuzz-relink.sh" \
-           "$AFLPP/fuzzbiosis-archive.sh" "$output/bin/"
+           "$WRAP/fuzzbiosis-archive.sh" "$output/bin/"
         FUZZ_BIN="$output/bin/afl-fuzz"
 
         tmp_input="$tmp_base/in_${FULL_ID}"

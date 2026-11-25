@@ -151,9 +151,11 @@ run_one() {
         wrap="$HOME/instrument"
         AFLPP_DIR="$(cd "$wrap/../AFLplusplus" && pwd)" \
             || { echo "Missing AFL++ checkout: $wrap/../AFLplusplus" >&2; return 1; }
-        for f in afl-fuzz afl-fuzz-relink.sh fuzzbiosis-archive.sh; do
-            [ -x "$AFLPP_DIR/$f" ] || { echo "Missing $AFLPP_DIR/$f (run build.sh)" >&2; return 1; }
+        for f in afl-fuzz afl-fuzz-relink.sh; do
+            [ -x "$AFLPP_DIR/$f" ] || { echo "Missing $AFLPP_DIR/$f (run build.slurm)" >&2; return 1; }
         done
+        [ -x "$wrap/fuzzbiosis-archive.sh" ] \
+            || { echo "Missing $wrap/fuzzbiosis-archive.sh" >&2; return 1; }
         FULL_ID="fuzzbiosis_${JOB}_${N}"
 
         # Per-run copy of the build output: de-instrumentation rewrites the
@@ -167,9 +169,10 @@ run_one() {
 
         # Per-run copy of afl-fuzz: de-instrumentation relinks afl-fuzz over
         # its own file and re-executes it, so runs must never share one.
-        # The two scripts it runs are looked up next to it.
+        # The two scripts it runs are looked up next to it: the relink
+        # script from the AFL++ checkout, the archive tool from $wrap.
         cp "$AFLPP_DIR/afl-fuzz" "$AFLPP_DIR/afl-fuzz-relink.sh" \
-           "$AFLPP_DIR/fuzzbiosis-archive.sh" "$output/bin/"
+           "$wrap/fuzzbiosis-archive.sh" "$output/bin/"
         FUZZ_BIN="$output/bin/afl-fuzz"
 
         tmp_input="$tmp_base/in_${FULL_ID}"
