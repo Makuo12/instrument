@@ -58,6 +58,8 @@ else
     fi
 fi
 
+chmod +x $wrap/fuzzbiosis-archive.sh
+
 # The patched AFL++ checkout: afl-fuzz and its GNUmakefile.
 AFLPP="${AFLPP:-$wrap/../AFLplusplus}"
 AFLPP="$(cd "$AFLPP" 2>/dev/null && pwd)" \
