@@ -1,4 +1,4 @@
-#include "DeEdge.h"
+#include <trap_common.h>
 #include <getopt.h>
 #include <cstdio>
 #include <cstdlib>

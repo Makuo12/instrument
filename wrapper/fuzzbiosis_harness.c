@@ -1,0 +1,211 @@
+#define _GNU_SOURCE
+#include <errno.h>
+#include <getopt.h>
+#include <setjmp.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/mman.h>
+#include <unistd.h>
+
+#include "shared.h"
+#include "global.h"
+#include "fuzzbiosis_mem_track.h"
+
+/*
+ * In-process harness: the target side of Fuzzbiosis, linked into libtarget.a
+ * together with the target and the rest of the runtime (shared.c, global.c,
+ * fuzzbiosis_mem_track.c, fuzzbiosis_new.cpp, fuzzbiosis_mmap_track.c,
+ * fuzzbiosis_filer.c). afl-fuzz calls it directly (src/afl-inproc.c):
+ *
+ *   fuzzbiosis_runtime_init()   once, after afl-fuzz has created the maps:
+ *                               trap runtime setup, then the baselines
+ *   LLVMFuzzerTestOneInput()    once per input: reset the previous input's
+ *                               state, hand the input over, run target_main
+ *
+ * This replaces the persistent forkserver harness (main + run_persistent):
+ * no fork, no SIGSTOP/SIGCONT, no pipes. What stays the same:
+ *   - the target's main() (renamed target_main by the redirect pass) gets
+ *     the input as a file path, plus TARGET_ARGS (default: "@@ /dev/null");
+ *   - the target's exit()/_exit()/_Exit() return to the harness (the
+ *     redirect pass sends them to __fuzzbiosis_exit & co below);
+ *   - between inputs: fflush, close the input's files, free its heap and
+ *     mappings, restore the globals.
+ *
+ * The reset runs at the START of each input, not at the end of the previous
+ * one: a crash or timeout makes afl-fuzz jump straight back out of the
+ * target, so code after target_main never runs for that input.
+ *
+ * Environment:
+ *   FUZZBIOSIS_TARGET_ARGS   arguments for target_main, "@@" = input path
+ *                            (default "@@ /dev/null")
+ *   plus the trap runtime's own (LOG_FILE, FOR_DE_INSTRUMENT, META_DATA_FILE,
+ *   LOOP_THRESHOLD_FILE, ...), read by shared.c as before.
+ *
+ * Must NOT be compiled with the FuzzbiosisRedirect pass (it is runtime).
+ */
+
+#define FB_EXPORT __attribute__((visibility("default")))
+
+extern int target_main(int argc, char **argv);
+
+/* All harness state lives in fuzzbiosis_state (KEEP): never part of the
+   global snapshot, so a restore cannot undo it. */
+static KEEP sigjmp_buf exit_env; /* where the target's exit() lands */
+static KEEP int input_fd = -1;   /* memfd holding the current input  */
+static KEEP char input_path[64];
+static KEEP char **target_argv;
+static KEEP int target_argc;
+static KEEP int ran_once;
+
+/* ------------------------------------------------------------------ */
+/* exit() interception (the redirect pass sends the target's calls here) */
+/* ------------------------------------------------------------------ */
+
+__attribute__((noreturn)) FB_EXPORT void __fuzzbiosis_exit(int value)
+{
+    siglongjmp(exit_env, value ? value : 1);
+}
+__attribute__((noreturn)) FB_EXPORT void __fuzzbiosis__exit(int value)
+{
+    siglongjmp(exit_env, value ? value : 1);
+}
+__attribute__((noreturn)) FB_EXPORT void __fuzzbiosis__Exit(int value)
+{
+    siglongjmp(exit_env, value ? value : 1);
+}
+
+/* Runtime-level fatal errors (including those in shared.c) really end the
+   process. In-process that is afl-fuzz itself, so use this only for
+   setup errors that make fuzzing impossible. This file is not compiled with
+   the redirect pass, so _exit here is the real one. */
+void fatal_exit(int code)
+{
+    _exit(code);
+}
+
+/* ------------------------------------------------------------------ */
+/* Setup                                                              */
+/* ------------------------------------------------------------------ */
+
+/* target_main's arguments: argv[0], then FUZZBIOSIS_TARGET_ARGS split on
+   spaces, with every "@@" replaced by the input's path. */
+static void build_target_args(void)
+{
+    const char *spec = getenv("FUZZBIOSIS_TARGET_ARGS");
+    if (!spec || !*spec)
+        spec = "@@ /dev/null";
+
+    char *copy = strdup(spec); /* never freed: lives for the process */
+    int cap = 8;
+    char **av = calloc(cap, sizeof(char *));
+    if (!copy || !av)
+    {
+        log_line("fuzzbiosis: out of memory building target arguments\n");
+        fatal_exit(EXIT_FAILURE);
+    }
+
+    int ac = 0;
+    av[ac++] = "target";
+    char *save = NULL;
+    for (char *tok = strtok_r(copy, " \t", &save); tok;
+         tok = strtok_r(NULL, " \t", &save))
+    {
+        if (ac + 2 > cap)
+        {
+            cap *= 2;
+            av = realloc(av, cap * sizeof(char *));
+            if (!av)
+                fatal_exit(EXIT_FAILURE);
+        }
+        av[ac++] = strcmp(tok, "@@") ? tok : input_path;
+    }
+    av[ac] = NULL;
+
+    target_argv = av;
+    target_argc = ac;
+}
+
+/* Called by afl-fuzz once the coverage maps exist (__AFL_SHM_ID and
+   __AFL_TRAP_VIRGIN_SHM_ID are set): the old harness main(), minus the
+   forkserver. The order matters as before: the meta/threshold fds and the
+   input file must be open before the fd snapshot, so the per-input reset
+   never closes them. */
+FB_EXPORT void fuzzbiosis_runtime_init(void)
+{
+    init_log_path();
+    setup_env(); /* FOR_DE_INSTRUMENT: id files vs. oracle (address) files */
+    setup_fd();
+
+    /* The input is handed to the target as a file. A memfd lives in memory
+       (no disk I/O); the target opens it by path through /proc/self/fd, which
+       gives it its own offset starting at 0 on every input. */
+    input_fd = memfd_create("fuzzbiosis_input", 0);
+    if (input_fd < 0)
+    {
+        log_line("fuzzbiosis: memfd_create failed: %s\n", strerror(errno));
+        fatal_exit(EXIT_FAILURE);
+    }
+    snprintf(input_path, sizeof(input_path), "/proc/self/fd/%d", input_fd);
+    build_target_args();
+
+    collect_traps();
+    make_pages_shared();
+
+    setup_shm();
+    setup_signal(); /* SIGTRAP: the self-disabling probes */
+
+    if (__untracer_setup_global())
+    {
+        log_line("failed to setup globals\n");
+        fatal_exit(EXIT_FAILURE);
+    }
+
+    __untracer_snapshot_fds();
+    __fuzzbiosis_heap_start();
+    __fuzzbiosis_mmap_start();
+}
+
+/* ------------------------------------------------------------------ */
+/* Per input                                                          */
+/* ------------------------------------------------------------------ */
+
+/* Undo everything the previous input left behind. Same order as the old
+   persistent loop: files, then heap (and mappings), then globals. */
+static void reset_previous_input(void)
+{
+    fflush(NULL);
+    close_open_file_handles();
+    __fuzzbiosis_free_open_heap();
+    __fuzzbiosis_free_open_mmap();
+    if (__untracer_restore_global())
+    {
+        log_line("__untracer_restore_global failed to clean\n");
+        fatal_exit(EXIT_FAILURE);
+    }
+}
+
+FB_EXPORT int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size)
+{
+    if (ran_once)
+        reset_previous_input();
+    ran_once = 1;
+
+    /* Replace the input file's contents. */
+    if (ftruncate(input_fd, 0) ||
+        pwrite(input_fd, data, size, 0) != (ssize_t)size)
+    {
+        log_line("fuzzbiosis: writing the input failed: %s\n", strerror(errno));
+        fatal_exit(EXIT_FAILURE);
+    }
+
+    optind = 0; /* glibc: also reinitializes getopt's internal state */
+
+    /* savemask = 1 as before: if the target changed its signal mask and then
+       called exit(), the jump restores it. */
+    if (sigsetjmp(exit_env, 1) == 0)
+        target_main(target_argc, target_argv);
+
+    return 0;
+}

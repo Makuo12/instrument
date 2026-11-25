@@ -1,7 +1,29 @@
 #define _GNU_SOURCE
 #include "shared.h"
 #include <signal.h>
+#include <sys/ipc.h>
+#include <sys/mman.h>
+#include <sys/shm.h>
 #include <sys/ucontext.h>
+
+/*
+ * Trap runtime, in-process version. Linked into libtarget.a with the
+ * target (built WITHOUT the redirect pass) and called by the harness
+ * (fuzzbiosis_harness.c, fuzzbiosis_runtime_init) once afl-fuzz has created
+ * the coverage maps:
+ *
+ *   init_log_path, setup_env, setup_fd   logging + meta/threshold files
+ *   collect_traps                        read the __traps table
+ *   make_pages_shared                    make the trap pages writable
+ *   setup_shm                            attach virgin_bits / trace_bits
+ *   setup_signal                         SIGTRAP -> trap_handler
+ *
+ * While the target runs, every first hit of a probe is an int3 (SIGTRAP):
+ * trap_handler records it in the shared maps (afl-fuzz reads the counters
+ * in trace_bits after the run), appends the id to META_DATA_FILE /
+ * LOOP_THRESHOLD_FILE (read by remove_edge at the next de-instrumentation),
+ * and patches the probe out of the code.
+ */
 
 /* ------------------------------------------------------------------ */
 /* Shared state                                                       */
@@ -55,7 +77,7 @@ static int open_append_env(const char *env_name)
         fatal_exit(EXIT_FAILURE);
     }
 
-    /* O_APPEND: every write lands at the end, even after a harness restart. */
+    /* O_APPEND: every write lands at the end, even after a restart. */
     int fd = open(path, O_CREAT | O_WRONLY | O_APPEND, 0644);
     if (fd < 0)
     {
@@ -163,6 +185,10 @@ static size_t fmt_i32(char *p, int32_t v)
     return len;
 }
 
+/* In oracle mode (FOR_DE_INSTRUMENT unset) the records carry probe
+ * ADDRESSES. With the target linked into afl-fuzz, those are addresses in
+ * the afl-fuzz binary that produced them, and they change with every
+ * relink. De-instrumentation mode records ids, which do not move. */
 void meta_data_dump(int32_t meta_id, uintptr_t addr)
 {
     char buf[64];
@@ -218,7 +244,7 @@ void record_hit(int32_t idx, uint32_t val, int is_loop)
     }
     uint32_t old = virgin_bits[idx];
     if (val <= old)
-        return; /* already known (also after a harness restart) */
+        return; /* already known (also after a restart: the map is restored) */
     virgin_bits[idx] = val;
     if (old == 0 && !is_loop)
         trace_bits[0]++; /* new edge */
@@ -232,6 +258,9 @@ void record_hit(int32_t idx, uint32_t val, int is_loop)
 /* SIGTRAP handler                                                    */
 /* ------------------------------------------------------------------ */
 
+/* Runs inside afl-fuzz's process, while the target runs. Its patches to the
+ * target's code (NOPs over retired probes, raised loop thresholds) persist
+ * for the rest of the process: there is no fork that could lose them. */
 void trap_handler(int sig, siginfo_t *info, void *ctx)
 {
     (void)sig;
@@ -240,6 +269,7 @@ void trap_handler(int sig, siginfo_t *info, void *ctx)
     uintptr_t rip = (uintptr_t)UC_PC(uc);
     uintptr_t addr = rip - 1;
 
+    /* afl-fuzz is linked -no-pie (base 0x400000), so this still holds. */
     if (addr < 0x400000)
     {
         sig_log("addr underflow, base address assumption wrong: ", addr);
@@ -271,8 +301,8 @@ void trap_handler(int sig, siginfo_t *info, void *ctx)
             unsigned char *cmp = (unsigned char *)(addr - 7);
 
             int layout_ok = cmp[0] == 0x3d &&                                      // cmp eax, imm32
-                             cmp[5] == 0x7e &&                                      // jle rel8
-                             cmp[16] == 0x83 && cmp[17] == 0xc0 && cmp[18] == 0x01; // addl $1,%eax
+                            cmp[5] == 0x7e &&                                      // jle rel8
+                            cmp[16] == 0x83 && cmp[17] == 0xc0 && cmp[18] == 0x01; // addl $1,%eax
 
             if (layout_ok)
             {
@@ -325,6 +355,11 @@ void setup_signal(void)
     struct sigaction sa;
     memset(&sa, 0, sizeof(sa));
     sigemptyset(&sa.sa_mask);
+    /* In-process, a timeout is a SIGALRM that jumps out of the target. Block
+     * it while the handler patches code: a jump in the middle of a patch
+     * would leave a half-written instruction that every later run executes.
+     * A pending timeout is delivered as soon as the handler returns. */
+    sigaddset(&sa.sa_mask, SIGALRM);
     sa.sa_sigaction = trap_handler;
     sa.sa_flags = SA_SIGINFO | SA_NODEFER;
     sigaction(SIGTRAP, &sa, NULL);
@@ -339,7 +374,7 @@ static uint32_t *attach_shm(const char *env_name, size_t nwords)
     const char *env = getenv(env_name);
     if (env == NULL)
     {
-        /* standalone replay: zero-filled map shared with the forked child */
+        /* standalone replay (no afl-fuzz): a private zero-filled map */
         void *p = mmap(NULL, nwords * sizeof(uint32_t), PROT_READ | PROT_WRITE,
                        MAP_SHARED | MAP_ANONYMOUS, -1, 0);
         if (p == MAP_FAILED)
@@ -386,7 +421,7 @@ void setup_shm(void)
 }
 
 /* ------------------------------------------------------------------ */
-/* Trap table + shared text mapping                                   */
+/* Trap table + writable trap pages                                   */
 /* ------------------------------------------------------------------ */
 
 extern void *__start___traps[];
@@ -443,6 +478,14 @@ void collect_traps(void)
     }
 }
 
+/* In-process: make the pages that hold traps writable. (Name kept so the
+ * harness call does not change; make_traps_writable would describe it.)
+ *
+ * The forkserver build remapped this range as one MAP_SHARED memfd mapping,
+ * so a persistent child's patches survived re-forking. In-process there is
+ * no fork per input: a patch stays on its own, and the pages only need to
+ * be writable. mprotect changes the permissions in place: no copy of the
+ * code, no extra file, no MAP_FIXED over code that is running. */
 void make_pages_shared(void)
 {
     long pg = sysconf(_SC_PAGESIZE);
@@ -453,14 +496,7 @@ void make_pages_shared(void)
 
     /* Each trap's full span: 0xcc + 4 id bytes (edge), or for loop headers
      * the 7-byte cmp/jcc before the trap + 0xcc + 4 marker + 4 id bytes.
-     * Any byte in that span may be rewritten, so every page it touches must
-     * be shared between all forked children.
-     *
-     * All traps live in the target's .text, which is one contiguous mapping.
-     * Remap the whole range [first trap page, last trap page] as ONE shared
-     * mapping instead of one mapping per page: fork() copies every mapping
-     * of the process, so thousands of per-page mappings made every execution
-     * pay milliseconds just to fork. */
+     * Any byte in that span may be rewritten by the trap handler. */
     uintptr_t lo = UINTPTR_MAX, hi = 0;
     for (size_t i = 0; i < g_trap_count; i++)
     {
@@ -476,41 +512,9 @@ void make_pages_shared(void)
     uintptr_t base = lo & pgmask;
     size_t len = ((hi & pgmask) + pg) - base;
 
-    int fd = memfd_create("text_shared", 0);
-    if (fd < 0)
+    if (mprotect((void *)base, len, PROT_READ | PROT_WRITE | PROT_EXEC) != 0)
     {
-        log_line("memfd_create failed: %s\n", strerror(errno));
-        fatal_exit(EXIT_FAILURE);
-    }
-
-    if (ftruncate(fd, len) != 0)
-    {
-        log_line("ftruncate(%zu) failed: %s\n", len, strerror(errno));
-        close(fd);
-        fatal_exit(EXIT_FAILURE);
-    }
-
-    size_t done = 0;
-    while (done < len)
-    {
-        ssize_t w = write(fd, (void *)(base + done), len - done);
-        if (w <= 0)
-        {
-            log_line("short write copying text %p (%zu/%zu): %s\n", (void *)base,
-                     done, len, strerror(errno));
-            close(fd);
-            fatal_exit(EXIT_FAILURE);
-        }
-        done += (size_t)w;
-    }
-
-    void *r = mmap((void *)base, len, PROT_READ | PROT_WRITE | PROT_EXEC,
-                   MAP_SHARED | MAP_FIXED, fd, 0);
-    close(fd); /* mapping holds its own reference */
-
-    if (r == MAP_FAILED)
-    {
-        log_line("mmap MAP_FIXED failed for %p (+%zu): %s\n", (void *)base, len,
+        log_line("mprotect %p (+%zu) failed: %s\n", (void *)base, len,
                  strerror(errno));
         fatal_exit(EXIT_FAILURE);
     }

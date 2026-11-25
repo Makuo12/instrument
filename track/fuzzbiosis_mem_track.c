@@ -1,28 +1,34 @@
 #define _GNU_SOURCE
 #include <errno.h>
+#include <malloc.h> /* memalign, pvalloc */
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/types.h>
-#include "global.h" /* also declares __real_malloc / __real_free */
+
+#include "fuzzbiosis_mem_track.h"
 
 /*
  * Tracks heap blocks allocated during one persistent iteration and frees
  * the survivors on reset.
  *
- * Link with:
- *   -Wl,--wrap=malloc -Wl,--wrap=calloc -Wl,--wrap=realloc -Wl,--wrap=free
- *   -Wl,--wrap=reallocarray -Wl,--wrap=memalign -Wl,--wrap=aligned_alloc
- *   -Wl,--wrap=posix_memalign -Wl,--wrap=valloc -Wl,--wrap=pvalloc
- *   -Wl,--wrap=strdup -Wl,--wrap=strndup
- *   -Wl,--wrap=getline -Wl,--wrap=getdelim
+ * The target is compiled with the FuzzbiosisRedirect LLVM pass, which rewrites
+ * every use of malloc, calloc, realloc, free, reallocarray, memalign,
+ * aligned_alloc, posix_memalign, valloc, pvalloc, strdup, strndup, getline
+ * and getdelim into a call to __fuzzbiosis_<name> below. No -Wl,--wrap
+ * flags are needed.
  *
- * Bookkeeping uses __real_malloc/__real_calloc/__real_free only, so it never
- * recurses into the wrappers and is never tracked itself. This file must NOT
- * go through CloneGlobalsPass.
+ * This file must NOT be compiled with the FuzzbiosisRedirect pass or with
+ * CloneGlobalsPass. Because the pass is not applied here, a plain call to
+ * malloc/free in this file goes straight to libc, so the bookkeeping never
+ * recurses into the wrappers and is never tracked itself.
  *
- * Table: open addressing instead of uthash.
+ * When the target is a shared library, link this file into the fuzzer
+ * executable with -rdynamic, so every version of the target library binds
+ * to this one copy of the tracking state.
+ *
+ * Table: open addressing.
  *   - The table is a plain array of the tracked pointers themselves
  *     (8 bytes per slot, 0 = empty), no per-block nodes.
  *   - Home slot by Fibonacci hashing: top bits of p * 2^64/phi, which spreads
@@ -33,21 +39,7 @@
  *     rest of the cluster moves up into the gap, so there are no tombstones
  *     to pile up under heavy malloc/free churn.
  *   - Reset scans the array, frees every entry and zeroes its slot.
- * Same semantics as the uthash version (verified with a differential test).
  */
-#define KEEP __attribute__((section("untracer_state")))
-
-void   *__real_calloc(size_t a, size_t b);
-void   *__real_realloc(void *p, size_t n);
-void   *__real_memalign(size_t al, size_t n);
-void   *__real_aligned_alloc(size_t al, size_t n);
-int     __real_posix_memalign(void **out, size_t al, size_t n);
-void   *__real_valloc(size_t n);
-void   *__real_pvalloc(size_t n);
-char   *__real_strdup(const char *s);
-char   *__real_strndup(const char *s, size_t n);
-ssize_t __real_getline(char **lp, size_t *n, FILE *f);
-ssize_t __real_getdelim(char **lp, size_t *n, int d, FILE *f);
 
 static KEEP uintptr_t *tab = NULL;     /* 0 = empty slot */
 static KEEP size_t     tab_cap = 0;    /* power of two */
@@ -62,7 +54,12 @@ static inline size_t slot_of(uintptr_t p) {
 }
 
 static void tab_init(size_t cap) {
-  tab = (uintptr_t *)__real_calloc(cap, sizeof(uintptr_t));
+  uintptr_t *t = (uintptr_t *)calloc(cap, sizeof(uintptr_t)); /* libc */
+  if (!t) {
+    perror("fuzzbiosis: heap table");
+    abort();
+  }
+  tab = t;
   tab_cap = cap;
   tab_shift = 64 - (unsigned)__builtin_ctzll(cap);
 }
@@ -84,7 +81,7 @@ static void tab_grow(void) {
   tab_live = 0;
   for (size_t i = 0; i < old_cap; i++)
     if (old[i]) tab_insert_raw(old[i]);
-  __real_free(old);
+  free(old); /* libc */
 }
 
 static inline void track_heap(void *p) {
@@ -92,6 +89,7 @@ static inline void track_heap(void *p) {
   if ((tab_live + 1) * 2 > tab_cap) tab_grow();
   tab_insert_raw((uintptr_t)p);
 }
+
 
 /* Returns 1 if p was tracked (and removes it). */
 static inline int untrack_heap(void *p) {
@@ -120,68 +118,82 @@ static inline int untrack_heap(void *p) {
   return 1;
 }
 
-void *__wrap_malloc(size_t n) {
-  void *p = __real_malloc(n);
+/* ---- replacements the pass redirects to ------------------------------- */
+
+void __fuzzbiosis_track_heap(void *p) {
+  track_heap(p);
+}
+
+void *__fuzzbiosis_malloc(size_t n) {
+  void *p = malloc(n);
   track_heap(p);
   return p;
 }
-void *__wrap_calloc(size_t a, size_t b) {
-  void *p = __real_calloc(a, b);
+
+void *__fuzzbiosis_calloc(size_t a, size_t b) {
+  void *p = calloc(a, b);
   track_heap(p);
   return p;
 }
-void *__wrap_memalign(size_t al, size_t n) {
-  void *p = __real_memalign(al, n);
+
+void *__fuzzbiosis_memalign(size_t al, size_t n) {
+  void *p = memalign(al, n);
   track_heap(p);
   return p;
 }
-void *__wrap_aligned_alloc(size_t al, size_t n) {
-  void *p = __real_aligned_alloc(al, n);
+
+void *__fuzzbiosis_aligned_alloc(size_t al, size_t n) {
+  void *p = aligned_alloc(al, n);
   track_heap(p);
   return p;
 }
-int __wrap_posix_memalign(void **out, size_t al, size_t n) {
-  int rc = __real_posix_memalign(out, al, n);
+
+int __fuzzbiosis_posix_memalign(void **out, size_t al, size_t n) {
+  int rc = posix_memalign(out, al, n);
   if (rc == 0) track_heap(*out);
   return rc;
 }
-void *__wrap_valloc(size_t n) {
-  void *p = __real_valloc(n);
-  track_heap(p);
-  return p;
-}
-void *__wrap_pvalloc(size_t n) {
-  void *p = __real_pvalloc(n);
-  track_heap(p);
-  return p;
-}
-char *__wrap_strdup(const char *s) {
-  char *p = __real_strdup(s);
-  track_heap(p);
-  return p;
-}
-char *__wrap_strndup(const char *s, size_t n) {
-  char *p = __real_strndup(s, n);
+
+void *__fuzzbiosis_valloc(size_t n) {
+  void *p = valloc(n);
   track_heap(p);
   return p;
 }
 
-/* libc-internal malloc calls are not wrapped; strdup/strndup are wrapped
- * explicitly above. Freeing an untracked (baseline) block costs one failed
- * lookup; with nothing tracked it costs nothing. */
-void __wrap_free(void *p) {
+void *__fuzzbiosis_pvalloc(size_t n) {
+  void *p = pvalloc(n);
+  track_heap(p);
+  return p;
+}
+
+char *__fuzzbiosis_strdup(const char *s) {
+  char *p = strdup(s);
+  track_heap(p);
+  return p;
+}
+
+char *__fuzzbiosis_strndup(const char *s, size_t n) {
+  char *p = strndup(s, n);
+  track_heap(p);
+  return p;
+}
+
+/* Allocations made inside libc (e.g. by fopen) are not redirected. Freeing
+ * an untracked (baseline) block costs one failed lookup; with nothing
+ * tracked it costs nothing. */
+void __fuzzbiosis_free(void *p) {
   if (p == NULL) return;
   untrack_heap(p);
-  __real_free(p);
+  free(p);
 }
 
-void *__wrap_realloc(void *p, size_t n) {
+void *__fuzzbiosis_realloc(void *p, size_t n) {
   if (p == NULL) {
-    void *r = __real_realloc(NULL, n);
+    void *r = realloc(NULL, n);
     track_heap(r);
     return r;
   }
-  void *r = __real_realloc(p, n);
+  void *r = realloc(p, n);
   if (r == NULL) {
     if (n == 0) untrack_heap(p); /* glibc: realloc(p, 0) frees p */
     return NULL;
@@ -190,16 +202,17 @@ void *__wrap_realloc(void *p, size_t n) {
   return r;
 }
 
-void *__wrap_reallocarray(void *p, size_t a, size_t b) {
+void *__fuzzbiosis_reallocarray(void *p, size_t a, size_t b) {
   size_t total;
   if (__builtin_mul_overflow(a, b, &total)) {
     errno = ENOMEM;
     return NULL;
   }
-  return __wrap_realloc(p, total);
+  return __fuzzbiosis_realloc(p, total);
 }
 
-/* getline/getdelim realloc *lineptr inside libc, bypassing the wrappers. */
+/* getline/getdelim realloc *lineptr inside libc, so the new buffer has to be
+ * tracked here after the fact. */
 static ssize_t line_common(char **lp, ssize_t r, char *old) {
   if (lp && *lp != old) {
     if (old == NULL)
@@ -209,31 +222,31 @@ static ssize_t line_common(char **lp, ssize_t r, char *old) {
   }
   return r;
 }
-ssize_t __wrap_getdelim(char **lp, size_t *n, int d, FILE *f) {
+
+ssize_t __fuzzbiosis_getdelim(char **lp, size_t *n, int d, FILE *f) {
   char *old = lp ? *lp : NULL;
-  return line_common(lp, __real_getdelim(lp, n, d, f), old);
-}
-ssize_t __wrap_getline(char **lp, size_t *n, FILE *f) {
-  char *old = lp ? *lp : NULL;
-  return line_common(lp, __real_getline(lp, n, f), old);
+  return line_common(lp, getdelim(lp, n, d, f), old);
 }
 
-/* Call once, right after __untracer_setup_global() / __untracer_snapshot_fds().
- * Everything allocated before this point is baseline and is never freed. */
-void __untracer_heap_start(void) {
+ssize_t __fuzzbiosis_getline(char **lp, size_t *n, FILE *f) {
+  char *old = lp ? *lp : NULL;
+  return line_common(lp, getline(lp, n, f), old);
+}
+
+
+/* ---- control ---------------------------------------------------------- */
+
+void __fuzzbiosis_heap_start(void) {
   if (!tab) tab_init(1024);
   heap_tracking = 1;
 }
 
-/* Call after close_open_file_handles() (streams may use tracked setvbuf
- * buffers) and before __untracer_restore_global(). Returns the number of
- * blocks freed. */
-int free_open_heap(void) {
+int __fuzzbiosis_free_open_heap(void) {
   int count = (int)tab_live;
   if (!tab_live) return 0;
   for (size_t i = 0; i < tab_cap; i++)
     if (tab[i]) {
-      __real_free((void *)tab[i]);
+      free((void *)tab[i]); /* libc */
       tab[i] = 0;
     }
   tab_live = 0;

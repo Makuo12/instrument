@@ -11,18 +11,16 @@
 #SBATCH --mem=0
 #SBATCH --output=./logs/fuzz_owl-%j.log
 #SBATCH --error=./logs/fuzz_owl-%j.log
-# Owl cluster. One node, one run of each fuzzer (7 runs in total).
+# Owl cluster. One node, one run of each fuzzer (4 runs in total).
 # Usage: mkdir -p logs && sbatch fuzz_owl.slurm
 #   short test: FUZZ_SECONDS=900 sbatch --time=00:30:00 fuzz_owl.slurm
 #
-# Seven fuzzers, every run pinned to its own core:
+# Four fuzzers, every run pinned to its own core:
 #   aflpp_no       stock AFL++ on pdftotext.stable, trimming disabled (AFL_DISABLE_TRIM=1)
-#   aflpp          stock AFL++ on pdftotext.stable  (fork per input)
+#   aflpp          stock AFL++ on pdftotext.stable  (fork per input, with trimming)
 #   aflpp_persist  stock AFL++ on pdftotext.persist (persistent, __AFL_LOOP)
-#   forkserver     AFL++ trap mode, fork-server harness, no de-instrumentation
-#   deforkserver   AFL++ trap mode, fork-server harness + de-instrumentation
-#   single         AFL++ trap mode, persistent closure harness
-#   de_single      AFL++ trap mode, persistent closure harness + de-instrumentation
+#   fuzzbiosis     Fuzzbiosis: trap probes + de-instrumentation, state reset,
+#                  target linked into afl-fuzz (single process)
 #
 # Nodes: the 160 standard Owl compute nodes owl[001-160], 2x AMD EPYC 9454
 # (Genoa): 2 sockets x 48 cores = 96 cores, no SMT, 773608 MB. Selected with
@@ -33,15 +31,15 @@
 # each, and each chiplet's 6 cores share one 32 MB L3 cache (0-5, 6-11, ...,
 # confirmed on owl041): 16 groups, 8 per socket (cores 0-47 = socket 0,
 # 48-95 = socket 1). Group 0 (cores 0-5) is left idle: core 0 runs the OS
-# and this script. The node runs 7 instances (one of each fuzzer) on every
-# other group, so every run has its own core AND its own L3 cache, with an
-# idle group between neighbours.
+# and this script. The 4 runs are spread over groups 1-15, so every run has
+# its own core AND its own L3 cache, two runs per socket:
 #
-#          aflpp_no aflpp aflpp_persist forkserver deforkserver single de_single
-#   run1:      7     19        31           43          55        67       79
+#          aflpp_no aflpp aflpp_persist fuzzbiosis
+#   group:     1      4        8            12
+#   core:      7     25       49            73
 set -uo pipefail
 RUNS=1                                             # runs of each fuzzer on this node
-FUZZERS=(aflpp_no aflpp aflpp_persist forkserver deforkserver single de_single)
+FUZZERS=(aflpp_no aflpp aflpp_persist fuzzbiosis)
 CLUSTER=6                                          # cores per L3 group (EPYC 9454: 6 per chiplet)
 EXPECT_CORES=96
 EXPECT_MEM=773608                                  # MB, standard owl[001-160] node
@@ -102,8 +100,11 @@ run_one() {
           META_DATA_FILE LOOP_THRESHOLD_FILE \
           ORACLE_META_DATA_FILE ORACLE_LOOP_THRESHOLD_FILE FOR_DE_INSTRUMENT \
           DE_EDGE_MAX DE_EDGE_ARC DE_CLANGXX DE_LINK_EXTRA DE_IR_FILE BASE_ADDRESS \
-          LOG_FILE TRAP_PERSIST_CNT
+          LOG_FILE TRAP_PERSIST_CNT \
+          FUZZBIOSIS_TARGET_ARGS FUZZBIOSIS_ARCHIVE FUZZBIOSIS_RELINK \
+          FUZZBIOSIS_TRAP_STATE FUZZBIOSIS_DE_ON FUZZBIOSIS_DE_EDGE_MAX
     FASTROOT=""
+    TARGET=()                                      # what follows "--" on the command line
 
     case "$FUZZER" in
     aflpp_no|aflpp|aflpp_persist)
@@ -137,101 +138,67 @@ run_one() {
 
         SUT="$BIN_DIR/$PROGRAM.$VARIANT"
         cp "$wrap/$PROGRAM.$VARIANT" "$SUT"; chmod +x "$SUT"
+        [ -x "$SUT" ] || { echo "Missing binary: $SUT" >&2; return 1; }
         FUZZ_BIN="$AFL_ROOT/bin/afl-fuzz"
+        TARGET=("$SUT" @@ /dev/null)
         cd "$WORK_DIR"
         ;;
-    forkserver|deforkserver|single|de_single)
-        # Trap-mode AFL++: all four share one build. build.sh (wrap=$HOME/instrument
-        # on arc) puts both oracles (forkserver.oracle, persistent.oracle) and
-        # everything the de-instrumentation relink needs into $wrap/output.
-        # The patched AFL++ checkout is the sibling directory ../AFLplusplus.
+    fuzzbiosis)
+        # build.sh (wrap=$HOME/instrument on arc) leaves the parts the
+        # de-instrumentation rebuild needs in $wrap/output, and builds the
+        # Fuzzbiosis afl-fuzz (target linked in) in the patched AFL++
+        # checkout, the sibling directory ../AFLplusplus.
         wrap="$HOME/instrument"
         AFLPP_DIR="$(cd "$wrap/../AFLplusplus" && pwd)" \
             || { echo "Missing AFL++ checkout: $wrap/../AFLplusplus" >&2; return 1; }
-        export AFL_TRAP_MODE=1
-        case "$FUZZER" in
-        forkserver)
-            runner="$wrap/forkserver"
-            FULL_ID="forkserver_aflpp_${JOB}_${N}" ;;
-        deforkserver)
-            runner="$wrap/deforkserver"
-            FULL_ID="de_forkserver_aflpp_${JOB}_${N}" ;;
-        single)
-            runner="$wrap/single"
-            FULL_ID="single_aflpp_${JOB}_${N}"
-            export TRAP_PERSIST_CNT=1000000 ;;     # inputs per child (same as ClosureX)
-        de_single)
-            runner="$wrap/desingle"
-            FULL_ID="de_single_aflpp_${JOB}_${N}"
-            export TRAP_PERSIST_CNT=1000000 ;;     # same as single
-        esac
-        output="$runner/output_${JOB}_${N}"        # per-run copy (de-instrumentation rewrites it)
-        rm -rf "$output"; mkdir -p "$output"
-        cp -r "$wrap/output/." "$output/"          # oracles, .bc, .ll, remove_edge, runtime .o
+        for f in afl-fuzz afl-fuzz-relink.sh fuzzbiosis-archive.sh; do
+            [ -x "$AFLPP_DIR/$f" ] || { echo "Missing $AFLPP_DIR/$f (run build.sh)" >&2; return 1; }
+        done
+        FULL_ID="fuzzbiosis_${JOB}_${N}"
+
+        # Per-run copy of the build output: de-instrumentation rewrites the
+        # IR, the meta files and libtarget.a in it.
+        output="$wrap/fuzzbiosis/output_${JOB}_${N}"
+        rm -rf "$output"; mkdir -p "$output/bin"
+        cp -r "$wrap/output/." "$output/"
+        for f in fuzzbiosis.ll remove_edge fuzzbiosis.o track.o; do
+            [ -e "$output/$f" ] || { echo "Missing $output/$f (run build.sh)" >&2; return 1; }
+        done
+
+        # Per-run copy of afl-fuzz: de-instrumentation relinks afl-fuzz over
+        # its own file and re-executes it, so runs must never share one.
+        # The two scripts it runs are looked up next to it.
+        cp "$AFLPP_DIR/afl-fuzz" "$AFLPP_DIR/afl-fuzz-relink.sh" \
+           "$AFLPP_DIR/fuzzbiosis-archive.sh" "$output/bin/"
+        FUZZ_BIN="$output/bin/afl-fuzz"
 
         tmp_input="$tmp_base/in_${FULL_ID}"
         OUTROOT="$tmp_base/$FULL_ID"
         RESULTS_DIR="$output/results"
-        FASTROOT="$tmpfs_base/${FULL_ID}_fast"     # trap-handler record files, every trap variant
+        FASTROOT="$tmpfs_base/${FULL_ID}_fast"     # trap-handler record files
         rm -rf "$FASTROOT"
         mkdir -p "$tmp_input" "$OUTROOT" "$RESULTS_DIR" "$FASTROOT"
 
-        export LOG_FILE="$OUTROOT/fuzzer_log_file" # harness log, ends up in the tarball
+        export LOG_FILE="$OUTROOT/fuzzer_log_file" # trap runtime log, ends up in the tarball
 
-        # Which harness: fork server or persistent closure.
-        if [ "$FUZZER" = single ] || [ "$FUZZER" = de_single ]; then
-            SUT="$output/persistent.oracle"
-            HARNESS_BC="$output/persistent.bc"
-        else
-            SUT="$output/forkserver.oracle"
-            HARNESS_BC="$output/forkserver.bc"
-        fi
+        # The target's own arguments: @@ = the in-memory input file.
+        export FUZZBIOSIS_TARGET_ARGS="@@ /dev/null"
 
-        if [ "$FUZZER" = deforkserver ] || [ "$FUZZER" = de_single ]; then
-            # De-instrumentation: the harness writes trap ids here (shared.c,
-            # FOR_DE_INSTRUMENT=1) and afl-fuzz's rebuild reads them.
-            export FOR_DE_INSTRUMENT=1
-            export META_DATA_FILE="$FASTROOT/fuzzer_meta_data.txt"
-            export LOOP_THRESHOLD_FILE="$FASTROOT/fuzzer_loop_threshold.txt"
-            : > "$META_DATA_FILE"; : > "$LOOP_THRESHOLD_FILE"
-            export OUTPUT_HOME="$output"           # per-run copy: rebuilds stay private
-            export DE_EDGE_MAX=4000
-            export DE_EDGE_ARC=1                   # bfd + --image-base, like the arc build
-            export BASE_ADDRESS=0x400000
-            # IR that remove_edge rewrites, relative to OUTPUT_HOME.
-            if [ "$FUZZER" = de_single ]; then
-                export DE_IR_FILE="main.persistent.ll"
-            else
-                export DE_IR_FILE="main.forkserver.ll"
-            fi
-            export DE_CLANGXX="$(llvm-config --bindir)/clang++"   # same clang as the build
+        # De-instrumentation: the trap handler writes retired ids here
+        # (shared.c, FOR_DE_INSTRUMENT=1) and the rebuild reads them.
+        export FOR_DE_INSTRUMENT=1
+        export META_DATA_FILE="$FASTROOT/fuzzer_meta_data.txt"
+        export LOOP_THRESHOLD_FILE="$FASTROOT/fuzzer_loop_threshold.txt"
+        : > "$META_DATA_FILE"; : > "$LOOP_THRESHOLD_FILE"
+        export OUTPUT_HOME="$output"               # per-run copy: rebuilds stay private
+        export DE_EDGE_MAX=4000
+        export DE_IR_FILE="fuzzbiosis.ll"          # relative to OUTPUT_HOME
+        export DE_CLANGXX="$(llvm-config --bindir)/clang++"   # same clang as the build
+        # Runtime objects every rebuilt libtarget.a must contain. The link
+        # flags (non-PIE, bfd, image base) are baked into afl-fuzz-relink.sh.
+        export DE_LINK_EXTRA="$output/fuzzbiosis.o $output/track.o"
 
-            # afl-fuzz links only the IR; everything else comes from
-            # DE_LINK_EXTRA: the split harness (shared.bc + this variant's
-            # harness .bc), plus for the persistent harness the closure
-            # runtime and the same --wrap flags as build.sh (WRAP_FLAGS).
-            DE_LINK_EXTRA="$output/shared.bc $HARNESS_BC"
-            if [ "$FUZZER" = de_single ]; then
-                DE_LINK_EXTRA="$DE_LINK_EXTRA \
-                $output/global.o $output/filer.o $output/mem_track.o \
-                -Wl,--wrap=fopen -Wl,--wrap=fopen64 -Wl,--wrap=freopen -Wl,--wrap=fdopen \
-                -Wl,--wrap=tmpfile -Wl,--wrap=popen -Wl,--wrap=fclose -Wl,--wrap=pclose \
-                -Wl,--wrap=malloc -Wl,--wrap=calloc -Wl,--wrap=realloc -Wl,--wrap=free \
-                -Wl,--wrap=reallocarray -Wl,--wrap=memalign -Wl,--wrap=aligned_alloc \
-                -Wl,--wrap=posix_memalign -Wl,--wrap=valloc -Wl,--wrap=pvalloc \
-                -Wl,--wrap=strdup -Wl,--wrap=strndup -Wl,--wrap=getline -Wl,--wrap=getdelim \
-                -Wl,--wrap=exit -Wl,--wrap=_exit -Wl,--wrap=_Exit"
-            fi
-            export DE_LINK_EXTRA
-        else
-            # Oracle only: the harness writes trap addresses here (shared.c,
-            # FOR_DE_INSTRUMENT unset). Nothing is rebuilt.
-            export ORACLE_META_DATA_FILE="$FASTROOT/oracle_fuzzer_meta_data.txt"
-            export ORACLE_LOOP_THRESHOLD_FILE="$FASTROOT/oracle_fuzzer_loop_threshold.txt"
-            : > "$ORACLE_META_DATA_FILE"; : > "$ORACLE_LOOP_THRESHOLD_FILE"
-        fi
-
-        FUZZ_BIN="$AFLPP_DIR/afl-fuzz"             # the patched afl-fuzz
+        TARGET=(/proc/self/exe)                    # the target lives inside afl-fuzz
         cd "$wrap"
         ;;
     *)
@@ -242,21 +209,19 @@ run_one() {
     cp -rf "$HOME/instrument/testcases/pdf/." "$tmp_input/"
 
     [ -d "$tmp_input" ] && [ -n "$(ls -A "$tmp_input")" ] || { echo "Empty seed dir: $tmp_input" >&2; return 1; }
-    [ -x "$SUT" ]      || { echo "Missing binary: $SUT" >&2; return 1; }
     [ -x "$FUZZ_BIN" ] || { echo "Missing afl-fuzz: $FUZZ_BIN" >&2; return 1; }
 
-    echo "run=$FULL_ID core=$CORE node=$(hostname -s) afl-fuzz=$FUZZ_BIN sut=$SUT"
+    echo "run=$FULL_ID core=$CORE node=$(hostname -s) afl-fuzz=$FUZZ_BIN target=${TARGET[*]}"
 
     FUZZ_PID=""
     trap '[ -n "$FUZZ_PID" ] && kill -INT "$FUZZ_PID" 2>/dev/null || true' TERM INT
 
-    # All seven are AFL++: -z = no deterministic stages (-d is deprecated),
+    # All four are AFL++: -z = no deterministic stages (-d is deprecated),
     # SIGINT makes afl-fuzz write its final stats before exiting.
-    # pdftotext needs "@@ /dev/null" (input, output); the harness ignores the 2nd arg.
     rc=0
     taskset -c "$CORE" timeout -s INT --kill-after=120 "$FUZZ_SECONDS" \
         "$FUZZ_BIN" -z -i "$tmp_input" -o "$OUTROOT" -t 5000 -m 2048 -- \
-        "$SUT" @@ /dev/null &
+        "${TARGET[@]}" &
     FUZZ_PID=$!
     wait "$FUZZ_PID" || rc=$?
     wait "$FUZZ_PID" 2>/dev/null || true
@@ -277,9 +242,9 @@ run_one() {
 }
 
 # Launch. Slot s (0..TOTAL-1) goes to L3 group 1 + s * (NCLUSTERS-1) / TOTAL,
-# spreading the 7 runs evenly over groups 1..15 (group 0 stays idle); the run
-# uses core 1 of its group. With 7 runs that is groups 1,3,5,7 on socket 0
-# and 9,11,13 on socket 1.
+# spreading the runs evenly over groups 1..15 (group 0 stays idle); the run
+# uses core 1 of its group. With 4 runs that is groups 1,4 on socket 0 and
+# 8,12 on socket 1.
 NF=${#FUZZERS[@]}
 PIDS=()
 for r in $(seq 1 "$RUNS"); do

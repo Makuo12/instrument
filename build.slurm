@@ -10,16 +10,33 @@
 #SBATCH --output=./logs/build-%j.log
 #SBATCH --error=./logs/build-%j.log
 
-# Trap-mode AFL++ with de-instrumentation.
-# Builds two oracles from the same whole-program bitcode:
-#   forkserver.oracle  - rename pass only, fork-server harness
-#   persistent.oracle  - rename + global (__cls_glob) passes, persistent harness
-#                        with the closure runtime (global/filer/mem_track)
-# $wrap is the patched AFL++ checkout; the run script copies $wrap/output.
+# Fuzzbiosis build: the target (pdftotext) linked into afl-fuzz.
+#
+#   whole-program bitcode --[fuzzbiosis-redirect]--> fuzzbiosis.ll
+#       (rename main, gather globals into __cls_glob, redirect libc calls)
+#   fuzzbiosis.ll --[edge]--> fuzzbiosis.ll with traps
+#   --[codegen only]--> fuzzbiosis_target.o
+#   fuzzbiosis_target.o + fuzzbiosis.o (harness, trap runtime)
+#                       + track.o (closure runtime) --> libtarget.a
+#   libtarget.a --[make afl-fuzz in the patched AFL++]--> afl-fuzz
+#
+# $wrap is the instrumentation dir (passes, wrapper/, src/, targets/);
+# $AFLPP is the patched AFL++ checkout, by default the sibling
+# $wrap/../AFLplusplus (the run scripts expect it there too).
+# The run scripts copy $wrap/output: de-instrumentation rebuilds from it.
+#
+# Usage: sbatch build.slurm arc      (local: ./build.slurm, from $wrap)
+#   SUT=rerun        also rebuild xpdf and extract its bitcode first
+#   TARGET_LIBS=...  libraries pdftotext needs (default -lstdc++)
 
 # -o pipefail: a failing command in a pipe (e.g. cmake ... | cat) fails the script.
 # Not using -u because Lmod's `module load` references unset variables.
 set -eo pipefail
+
+if [[ "$(uname -s)" != "Linux" ]]; then
+    echo "Unsupported OS: $(uname -s) (Linux only)" >&2
+    exit 1
+fi
 
 if [ "${1:-}" = "arc" ]; then
     module load LLVM/20.1.8-GCCcore-14.3.0
@@ -33,7 +50,7 @@ else
     # Local: pin everything to LLVM 20 so the pass plugin, opt and clang agree.
     export LLVM_CC_NAME=clang-20
     export LLVM_CXX_NAME=clang++-20
-    wrap=$(pwd)                           # run from the AFL++ checkout
+    wrap=$(pwd)                           # run from the instrumentation dir
     if command -v llvm-config-20 >/dev/null 2>&1; then
         LLVM_CONFIG=llvm-config-20
     else
@@ -41,9 +58,23 @@ else
     fi
 fi
 
+# The patched AFL++ checkout: afl-fuzz, its GNUmakefile, fuzzbiosis-archive.sh.
+AFLPP="${AFLPP:-$wrap/../AFLplusplus}"
+AFLPP="$(cd "$AFLPP" 2>/dev/null && pwd)" \
+    || { echo "ERROR: patched AFL++ checkout not found (set AFLPP)" >&2; exit 1; }
+for f in GNUmakefile fuzzbiosis-archive.sh src/afl-inproc.c src/afl-fuzz-restart.c; do
+    [ -e "$AFLPP/$f" ] || { echo "ERROR: $AFLPP/$f missing" >&2; exit 1; }
+done
+
 # Image base for the non-PIE link. The trap handler aborts on addresses
 # below 0x400000, so this must be at least that.
 : "${BASE_ADDRESS:=0x400000}"
+
+# Libraries the target needs at the afl-fuzz link. extract-bc gives
+# pdftotext's own code, not the libraries CMake linked it with: copy any
+# -l... from $BUILD/xpdf/CMakeFiles/pdftotext.dir/link.txt into this
+# (e.g. TARGET_LIBS="-lstdc++ -lpthread -lz").
+: "${TARGET_LIBS:=-lstdc++}"
 
 PERF_FLAGS="-O3 -funroll-loops -DNDEBUG -fno-stack-protector -fomit-frame-pointer -fno-semantic-interposition -fvisibility=hidden"
 
@@ -64,15 +95,9 @@ if [[ "${SUT:-}" = "rerun" ]]; then
 
     rm -rf "$BUILD"
 
-    COVERAGE_FLAGS="-I $wrap/include -fno-pie"
-    EXTRA_ARGS=()
-
-    case "$(uname -s)" in
-    Darwin) ;;
-    Linux)  EXTRA_ARGS=(-DCMAKE_EXE_LINKER_FLAGS="-no-pie"
-                        -DCMAKE_SHARED_LINKER_FLAGS="-no-pie") ;;
-    *) echo "Unknown OS: $(uname -s)"; exit 1 ;;
-    esac
+    # -fno-common: every global gets a real definition, so the redirect pass
+    # can place it in __cls_glob and the state reset restores it.
+    COVERAGE_FLAGS="-I $wrap/include -fno-pie -fno-common"
 
     cmake -S "$SRC" -B "$BUILD" \
         -DCMAKE_BUILD_TYPE=Release \
@@ -81,7 +106,8 @@ if [[ "${SUT:-}" = "rerun" ]]; then
         -DCMAKE_TRY_COMPILE_TARGET_TYPE=STATIC_LIBRARY \
         -DCMAKE_C_FLAGS="$COVERAGE_FLAGS" \
         -DCMAKE_CXX_FLAGS="$COVERAGE_FLAGS" \
-        "${EXTRA_ARGS[@]}"
+        -DCMAKE_EXE_LINKER_FLAGS="-no-pie" \
+        -DCMAKE_SHARED_LINKER_FLAGS="-no-pie"
 
     cmake --build "$BUILD" -j"$(nproc)"
 
@@ -102,7 +128,7 @@ mkdir -p "$OUT"
 cp "$TARGET_BC" "$OUT/whole_program.bc"
 
 # ------------------------------------------------------------------ #
-# LLVM pass plugin                                                    #
+# LLVM pass plugin (fuzzbiosis-redirect)                              #
 # ------------------------------------------------------------------ #
 echo "Building llvm passes in instrument"
 cmake -B "$wrap/build" -S "$wrap" \
@@ -111,23 +137,23 @@ cmake -B "$wrap/build" -S "$wrap" \
 cmake --build "$wrap/build" -j"$(nproc)"
 
 # ------------------------------------------------------------------ #
-# Harness bitcode. The de-instrumentation relink needs shared.bc plus #
-# the matching harness .bc (forkserver.bc or persistent.bc).          #
-# $wrap/include provides config.h (TRAP_VIRGIN_WORDS, SHM_ID, ...)    #
-# so the harness agrees with afl-fuzz.                                #
+# Harness + trap runtime -> fuzzbiosis.o. Built WITHOUT the redirect  #
+# pass. $wrap/include provides config.h (TRAP_VIRGIN_WORDS, SHM_ID,   #
+# ...), which must match AFL++'s so the maps agree.                   #
 # ------------------------------------------------------------------ #
-echo "Building harness bitcode"
-for f in shared forkserver persistent; do
+echo "Building harness and trap runtime"
+for f in shared fuzzbiosis_harness; do
     "$BIN_PATH/clang" -O2 -funroll-loops -I "$wrap/include" \
-        -c -emit-llvm "$wrap/wrapper/$f.c" -o "$OUT/$f.bc"
+        -c "$wrap/wrapper/$f.c" -o "$OUT/$f.o"
 done
+"$BIN_PATH/clang++" -r -o "$OUT/fuzzbiosis.o" "$OUT/fuzzbiosis_harness.o" "$OUT/shared.o"
 
 # ------------------------------------------------------------------ #
 # Instrumentation and de-instrumentation tools                        #
 # ------------------------------------------------------------------ #
 echo "Building edge-only binary"
 "$BIN_PATH/clang++" "$wrap/src/EdgeCount.cc" "$wrap/src/EdgeHandler.cc" \
-    "$wrap/src/PCTable.cc" "$wrap/src/Instrumentation.cc" \
+    "$wrap/src/Instrumentation.cc" \
     -I "$wrap/include" -o "$OUT/edge" \
     $($LLVM_CONFIG --cxxflags --ldflags --libs core irreader analysis) \
     $($LLVM_CONFIG --system-libs) $PERF_FLAGS
@@ -139,100 +165,97 @@ echo "Building de-instrumentation tool"
     $($LLVM_CONFIG --system-libs) $PERF_FLAGS
 
 # ------------------------------------------------------------------ #
-# IR passes                                                           #
+# IR pass: fuzzbiosis-redirect renames main -> target_main, gathers   #
+# the target's globals into __cls_glob, and redirects libc/C++ calls  #
+# (malloc, fopen, exit, operator new, ...) to the closure runtime.    #
+# Applied to the stored IR: the codegen below (and every rebuild)     #
+# uses -disable-llvm-passes, which also skips pass plugins.           #
 # ------------------------------------------------------------------ #
-# "rename": RenameMainPass (main -> target_main). Used by both oracles.
 "$BIN_PATH/opt" \
-    -load-pass-plugin="$wrap/build/Untracer.so" \
-    -passes="rename" \
-    "$OUT/whole_program.bc" -o "$OUT/rename.bc"
-
-# "global": CloneGlobalsPass (globals -> __cls_glob). Persistent mode only.
-"$BIN_PATH/opt" \
-    -load-pass-plugin="$wrap/build/Untracer.so" \
-    -passes="global" \
-    "$OUT/rename.bc" -o "$OUT/global.bc"
+    -load-pass-plugin="$wrap/build/Fuzzbiosis.so" \
+    -passes="fuzzbiosis-redirect" \
+    "$OUT/whole_program.bc" -o "$OUT/fuzzbiosis.bc"
 
 echo "Disassembling bitcode to LLVM IR"
-"$BIN_PATH/llvm-dis" "$OUT/rename.bc" -o "$OUT/rename.ll"   # fork server
-"$BIN_PATH/llvm-dis" "$OUT/global.bc" -o "$OUT/global.ll"   # persistent
+"$BIN_PATH/llvm-dis" "$OUT/fuzzbiosis.bc" -o "$OUT/fuzzbiosis.ll"
 
 # ------------------------------------------------------------------ #
-# Closure runtime (persistent mode only). Compiled with optimization  #
-# because the final link uses -disable-llvm-passes. The objects stay  #
-# in output/: de-instrumentation relinks with them (DE_LINK_EXTRA).   #
+# Closure runtime -> track.o. Built WITHOUT the redirect pass, with   #
+# optimization (the codegen of the target uses -disable-llvm-passes). #
+# The objects stay in output/: rebuilds bundle them (DE_LINK_EXTRA).  #
 # ------------------------------------------------------------------ #
 echo "Building closure runtime"
-for f in global filer mem_track; do
+for f in global filer mem_track mmap; do
+    if [[ $f = "mem_track" ]]; then
+        "$BIN_PATH/clang++" -O2 -funroll-loops -I "$wrap/include" \
+            -c "$wrap/wrapper/fuzzbiosis_$f.cpp" -o "$OUT/fuzzbiosis_cpp_$f.o"
+    fi
     "$BIN_PATH/clang" -O2 -funroll-loops -I "$wrap/include" \
-        -c "$wrap/wrapper/$f.c" -o "$OUT/$f.o"
+        -c "$wrap/wrapper/fuzzbiosis_$f.c" -o "$OUT/fuzzbiosis_$f.o"
 done
-RUNTIME=("$OUT/global.o" "$OUT/filer.o" "$OUT/mem_track.o")
+
+RUNTIME=("$OUT/fuzzbiosis_global.o" "$OUT/fuzzbiosis_filer.o" "$OUT/fuzzbiosis_mem_track.o" "$OUT/fuzzbiosis_mmap.o" "$OUT/fuzzbiosis_cpp_mem_track.o")
+"$BIN_PATH/clang" -r -o "$OUT/track.o" "${RUNTIME[@]}"
 
 # ------------------------------------------------------------------ #
-# Insert traps                                                        #
+# Insert traps (after the redirect pass, so no probe state is swept   #
+# into the __cls_glob snapshot region)                                #
 # ------------------------------------------------------------------ #
 echo "Instrumenting"
-"$OUT/edge" "$OUT/rename.ll" "$OUT/main.forkserver.ll"
-"$OUT/edge" "$OUT/global.ll" "$OUT/main.persistent.ll"
-
-# Must be identical to DE_LINK_EXTRA's flags in the run script.
-WRAP_FLAGS=(
-    -Wl,--wrap=fopen -Wl,--wrap=fopen64 -Wl,--wrap=freopen -Wl,--wrap=fdopen
-    -Wl,--wrap=tmpfile -Wl,--wrap=popen -Wl,--wrap=fclose -Wl,--wrap=pclose
-    -Wl,--wrap=malloc -Wl,--wrap=calloc -Wl,--wrap=realloc -Wl,--wrap=free
-    -Wl,--wrap=reallocarray -Wl,--wrap=memalign -Wl,--wrap=aligned_alloc
-    -Wl,--wrap=posix_memalign -Wl,--wrap=valloc -Wl,--wrap=pvalloc
-    -Wl,--wrap=strdup -Wl,--wrap=strndup -Wl,--wrap=getline -Wl,--wrap=getdelim
-    -Wl,--wrap=exit -Wl,--wrap=_exit -Wl,--wrap=_Exit
-)
+"$OUT/edge" "$OUT/fuzzbiosis.ll" "$OUT/fuzzbiosis.ll"
 
 # ------------------------------------------------------------------ #
-# Final link. -disable-llvm-passes: only generate code from the       #
-# already-instrumented IR. The de-instrumentation relink must use the #
-# same flags.                                                         #
+# Target object: code generation only. Must match stage 2 of the      #
+# de-instrumentation rebuild (afl-fuzz-deinstr.c), which uses exactly #
+# PERF_FLAGS + -Xclang -disable-llvm-passes.                          #
 # ------------------------------------------------------------------ #
-if [[ "$(uname -s)" != "Linux" ]]; then
-    echo "Unsupported OS: $(uname -s) (Linux only)"
-    exit 1
-fi
+echo "Compiling the instrumented IR"
+"$BIN_PATH/clang++" $PERF_FLAGS -Xclang -disable-llvm-passes \
+    -c "$OUT/fuzzbiosis.ll" -o "$OUT/fuzzbiosis_target.o"
 
+# ------------------------------------------------------------------ #
+# Archive: target + harness/trap runtime + closure runtime, one       #
+# object, every symbol hidden except the entry points.                #
+# ------------------------------------------------------------------ #
+echo "Building libtarget.a"
+"$AFLPP/fuzzbiosis-archive.sh" -o "$OUT/libtarget.a" \
+    "$OUT/fuzzbiosis_target.o" "$OUT/fuzzbiosis.o" "$OUT/track.o"
+
+# ------------------------------------------------------------------ #
+# afl-fuzz with the target linked in. The non-PIE / image-base flags  #
+# belong to afl-fuzz's link now (the target lives inside it); make    #
+# also writes them into afl-fuzz-relink.sh for every rebuild.         #
+#                                                                     #
+# Clean first: -flto object files only link with the same GCC that    #
+# created them (GCC 11 objects + GCC 14 link = error), and make would #
+# keep an old afl-fuzz when only the link flags changed.              #
+#                                                                     #
+# CC is a full path: afl-fuzz-relink.sh records it, so every          #
+# de-instrumentation relink during fuzzing uses this exact GCC,       #
+# whatever the fuzzing job's PATH is.                                 #
+#                                                                     #
+# Do not rebuild in $AFLPP while campaigns run: their relinks use the #
+# objects in $AFLPP/src/fb-*.o.                                       #
+# ------------------------------------------------------------------ #
 LINK_FLAGS=(-no-pie)
 if [[ "${1:-}" = arc ]]; then
     LINK_FLAGS+=(-fuse-ld=bfd "-Wl,--image-base=$BASE_ADDRESS" -Wl,-z,noseparate-code)
 fi
 
-echo "Building forkserver.oracle"
-# No closure runtime or --wrap: the fork server gets a fresh process per input.
-"$BIN_PATH/clang++" $PERF_FLAGS -Xclang -disable-llvm-passes -I "$wrap/include" \
-    "$OUT/main.forkserver.ll" "$OUT/shared.bc" "$OUT/forkserver.bc" \
-    "${LINK_FLAGS[@]}" \
-    -o "$OUT/forkserver.oracle"
+echo "Building afl-fuzz (Fuzzbiosis: target linked in) in $AFLPP"
+rm -f "$AFLPP"/src/*.o "$AFLPP/afl-fuzz" "$AFLPP/afl-fuzz-relink.sh"
+make -C "$AFLPP" afl-fuzz NO_PYTHON=1 NO_NYX=1 \
+    CC="$(command -v gcc)" \
+    TARGET_LIB="$OUT/libtarget.a" \
+    FUZZBIOSIS_LDFLAGS="${LINK_FLAGS[*]}" \
+    FUZZBIOSIS_LIBS="$TARGET_LIBS"
 
-echo "Building persistent.oracle"
-"$BIN_PATH/clang++" $PERF_FLAGS -Xclang -disable-llvm-passes -I "$wrap/include" \
-    "$OUT/main.persistent.ll" "$OUT/shared.bc" "$OUT/persistent.bc" "${RUNTIME[@]}" \
-    "${WRAP_FLAGS[@]}" \
-    "${LINK_FLAGS[@]}" \
-    -o "$OUT/persistent.oracle"
+# Quick sanity check: the target is in, and the relink script exists.
+# (grep reads all of nm's output: with -q it would stop early, nm would get
+# SIGPIPE, and pipefail would turn that into a false failure.)
+nm "$AFLPP/afl-fuzz" | grep " T LLVMFuzzerTestOneInput$" >/dev/null \
+    || { echo "ERROR: LLVMFuzzerTestOneInput not linked into afl-fuzz" >&2; exit 1; }
+[ -x "$AFLPP/afl-fuzz-relink.sh" ] \
+    || { echo "ERROR: $AFLPP/afl-fuzz-relink.sh was not generated" >&2; exit 1; }
 
-# ------------------------------------------------------------------ #
-# Sanity checks: fail the build now rather than at fuzzing time       #
-# ------------------------------------------------------------------ #
-if ! objdump -h "$OUT/persistent.oracle" | grep -q "__cls_glob"; then
-    echo "ERROR: no __cls_glob section in persistent.oracle (globals pass did not run)" >&2
-    exit 1
-fi
-if ! grep -qa "##SIG_AFL_PERSISTENT##" "$OUT/persistent.oracle"; then
-    # Warning, not error: the current wrapper/persistent.c is still a fork
-    # server. Turn this into an error once the persistent loop is written.
-    echo "WARNING: persistent-mode marker missing in persistent.oracle" >&2
-fi
-for f in remove_edge forkserver.oracle persistent.oracle \
-         main.forkserver.ll main.persistent.ll \
-         shared.bc forkserver.bc persistent.bc \
-         global.o filer.o mem_track.o; do
-    [ -f "$OUT/$f" ] || { echo "ERROR: output/$f missing (needed for rebuilds)" >&2; exit 1; }
-done
-
-echo "Done with build"
+echo "Done: $AFLPP/afl-fuzz with the target linked in; rebuild inputs in $OUT"

@@ -1,7 +1,5 @@
 #pragma once
 #include "trap_common.h"
-#include <map>
-#include <string>
 using namespace llvm;
 struct BlockInfo
 {
@@ -14,7 +12,7 @@ void handleInvokeEdges(Instruction &TI, int &invokeAddedCount, SmallPtrSet<Basic
 void handleIfEdges(Instruction &TI, int &count, SmallPtrSet<BasicBlock *, 16> &seen);
 void countCriticalEdge(Instruction &TI, int &globalCount, int &criticalEdgeCount);
 void insertCounterGuard(BasicBlock *HeaderBB, GlobalVariable *CounterArr, unsigned slot, int &count);
-bool foundInSkipFunctions(StringRef fName);
+void instrumentBlocks(Function &F, SmallPtrSet<BasicBlock *, 16> &seen, int &pctableCount);
 Function *getOrCreateResetFn(Module &M);
 bool processLoop(Function *F, GlobalVariable *CounterArr, unsigned &slot, int &count);
 bool shouldProcessFunction(Function &F);

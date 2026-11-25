@@ -12,13 +12,11 @@ include_directories(${LLVM_INCLUDE_DIRS} include/)
 add_definitions(${LLVM_DEFINITIONS})
 
 # GOOD: Use LLVM's dedicated macro for pass plugins instead of add_library(MODULE)
-add_llvm_pass_plugin(Untracer
-    ./src/Pass.cc
-    ./src/RenameMainPass.cpp
-    ./src/GlobalPass.cpp
+add_llvm_pass_plugin(Fuzzbiosis
+    ./src/FuzzbiosisRedirectPass.cpp
 )
 
-set_target_properties(Untracer PROPERTIES
+set_target_properties(Fuzzbiosis PROPERTIES
     CXX_STANDARD 17
     CXX_STANDARD_REQUIRED ON
 )
