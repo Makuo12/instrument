@@ -191,10 +191,10 @@ echo "Building closure runtime"
 for f in global filer mem_track mmap; do
     if [[ $f = "mem_track" ]]; then
         "$BIN_PATH/clang++" -O2 -funroll-loops -I "$wrap/include" \
-            -c "$wrap/wrapper/fuzzbiosis_$f.cpp" -o "$OUT/fuzzbiosis_cpp_$f.o"
+            -c "$wrap/track/fuzzbiosis_$f.cpp" -o "$OUT/fuzzbiosis_cpp_$f.o"
     fi
     "$BIN_PATH/clang" -O2 -funroll-loops -I "$wrap/include" \
-        -c "$wrap/wrapper/fuzzbiosis_$f.c" -o "$OUT/fuzzbiosis_$f.o"
+        -c "$wrap/track/fuzzbiosis_$f.c" -o "$OUT/fuzzbiosis_$f.o"
 done
 
 RUNTIME=("$OUT/fuzzbiosis_global.o" "$OUT/fuzzbiosis_filer.o" "$OUT/fuzzbiosis_mem_track.o" "$OUT/fuzzbiosis_mmap.o" "$OUT/fuzzbiosis_cpp_mem_track.o")
