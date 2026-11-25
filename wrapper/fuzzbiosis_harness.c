@@ -12,12 +12,14 @@
 #include "shared.h"
 #include "global.h"
 #include "fuzzbiosis_mem_track.h"
+#include "fuzzbiosis_filer.h"
 
 /*
  * In-process harness: the target side of Fuzzbiosis, linked into libtarget.a
- * together with the target and the rest of the runtime (shared.c, global.c,
- * fuzzbiosis_mem_track.c, fuzzbiosis_new.cpp, fuzzbiosis_mmap_track.c,
- * fuzzbiosis_filer.c). afl-fuzz calls it directly (src/afl-inproc.c):
+ * together with the target and the rest of the runtime (shared.c,
+ * fuzzbiosis_global.c, fuzzbiosis_mem_track.c, fuzzbiosis_mem_track.cpp,
+ * fuzzbiosis_mmap.c, fuzzbiosis_filer.c). afl-fuzz calls it directly
+ * (src/afl-inproc.c):
  *
  *   fuzzbiosis_runtime_init()   once, after afl-fuzz has created the maps:
  *                               trap runtime setup, then the baselines
@@ -27,7 +29,8 @@
  * This replaces the persistent forkserver harness (main + run_persistent):
  * no fork, no SIGSTOP/SIGCONT, no pipes. What stays the same:
  *   - the target's main() (renamed target_main by the redirect pass) gets
- *     the input as a file path, plus TARGET_ARGS (default: "@@ /dev/null");
+ *     the input as a file path, plus FUZZBIOSIS_TARGET_ARGS
+ *     (default: "@@ /dev/null");
  *   - the target's exit()/_exit()/_Exit() return to the harness (the
  *     redirect pass sends them to __fuzzbiosis_exit & co below);
  *   - between inputs: fflush, close the input's files, free its heap and
@@ -156,13 +159,13 @@ FB_EXPORT void fuzzbiosis_runtime_init(void)
     setup_shm();
     setup_signal(); /* SIGTRAP: the self-disabling probes */
 
-    if (__untracer_setup_global())
+    if (__fuzzbiosis_setup_global())
     {
-        log_line("failed to setup globals\n");
+        log_line("fuzzbiosis: failed to set up the global snapshot\n");
         fatal_exit(EXIT_FAILURE);
     }
 
-    __untracer_snapshot_fds();
+    __fuzzbiosis_snapshot_fds();
     __fuzzbiosis_heap_start();
     __fuzzbiosis_mmap_start();
 }
@@ -176,12 +179,12 @@ FB_EXPORT void fuzzbiosis_runtime_init(void)
 static void reset_previous_input(void)
 {
     fflush(NULL);
-    close_open_file_handles();
+    __fuzzbiosis_close_open_file_handles();
     __fuzzbiosis_free_open_heap();
     __fuzzbiosis_free_open_mmap();
-    if (__untracer_restore_global())
+    if (__fuzzbiosis_restore_global())
     {
-        log_line("__untracer_restore_global failed to clean\n");
+        log_line("fuzzbiosis: restoring the globals failed\n");
         fatal_exit(EXIT_FAILURE);
     }
 }
