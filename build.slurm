@@ -199,7 +199,7 @@ for f in global filer mem_track mmap; do
         -c "$wrap/track/fuzzbiosis_$f.c" -o "$OUT/fuzzbiosis_$f.o"
 done
 
-RUNTIME=("$OUT/fuzzbiosis_global.o" "$OUT/fuzzbiosis_filer.o" "$OUT/fuzzbiosis_mem_track.o" "$OUT/fuzzbiosis_mmap.o" "$OUT/fuzzbiosis_cpp_mem_track.o")
+RUNTIME=("$OUT/fuzzbiosis_global.o" "$OUT/fuzzbiosis_filer.o" "$OUT/fuzzbiosis_log.o" "$OUT/fuzzbiosis_mem_track.o" "$OUT/fuzzbiosis_mmap.o" "$OUT/fuzzbiosis_cpp_mem_track.o")
 "$BIN_PATH/clang" -r -o "$OUT/track.o" "${RUNTIME[@]}"
 
 # ------------------------------------------------------------------ #
