@@ -12,6 +12,7 @@
 #include "shared.h"
 #include "global.h"
 #include "fuzzbiosis_mem_track.h"
+#include "fuzzbiosis_log.h"
 #include "fuzzbiosis_filer.h"
 
 /*
@@ -103,7 +104,7 @@ static void build_target_args(void)
 
     char *copy = strdup(spec); /* never freed: lives for the process */
     int cap = 8;
-    char **av = calloc(cap, sizeof(char *));
+    char **av = (char **)calloc(cap, sizeof(char *));
     if (!copy || !av)
     {
         log_line("fuzzbiosis: out of memory building target arguments\n");
@@ -119,7 +120,7 @@ static void build_target_args(void)
         if (ac + 2 > cap)
         {
             cap *= 2;
-            av = realloc(av, cap * sizeof(char *));
+            av = (char **)realloc(av, cap * sizeof(char *));
             if (!av)
                 fatal_exit(EXIT_FAILURE);
         }

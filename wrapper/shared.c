@@ -440,7 +440,7 @@ static size_t g_trap_count;
 void collect_traps(void)
 {
     size_t n = (size_t)(__stop___traps - __start___traps);
-    g_traps = malloc(n * sizeof(trap_entry));
+    g_traps = (trap_entry *)malloc(n * sizeof(trap_entry));
     if (!g_traps)
     {
         log_line("collect_traps: oom\n");
