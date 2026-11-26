@@ -106,7 +106,7 @@ static inline void ctrack(void *p, size_t size, bool is_array)
         ctab_init(1024);
     if ((ctab_live + 1) * 2 > ctab_cap)
         ctab_grow();
-    FB_LOG("alloc for: ctrack: %p", p);
+    // FB_LOG("alloc for: ctrack: %p", p);
     ctab_insert_raw((uintptr_t)p, size, is_array);
 }
 
@@ -141,7 +141,7 @@ static inline bool cuntrack(void *p)
     }
     ctab[i] = cpp_slot{};
     ctab_live--;
-    FB_LOG("untrack for: ctrack: %p", p);
+    // FB_LOG("untrack for: ctrack: %p", p);
     return true;
 }
 

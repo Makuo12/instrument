@@ -77,7 +77,7 @@ extern "C"
     snapshot = buf;
     snapshot_size = size;
     ready = 1;
-    FB_LOG("global snapshot: %zu bytes", size);
+    // FB_LOG("global snapshot: %zu bytes", size);
     return 0;
   }
 
