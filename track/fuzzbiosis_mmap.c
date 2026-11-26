@@ -28,6 +28,10 @@
  * go straight to libc. State lives in the fuzzbiosis_state section (KEEP),
  * outside the global snapshot.
  *
+ * Tracking is on once __fuzzbiosis_tracking is set (fuzzbiosis_mem_track.c);
+ * mappings made before that are baseline. The table is created on first
+ * use.
+ *
  * Log (fuzzbiosis_log.h): one line per reset that had to release leftover
  * mappings, with their number and total length.
  */
@@ -50,7 +54,6 @@ static KEEP mmap_entry *mmap_tab = NULL;
 static KEEP size_t mmap_tab_cap = 0;      /* power of two */
 static KEEP unsigned mmap_tab_shift = 64; /* 64 - log2(cap) */
 static KEEP size_t mmap_tab_live = 0;
-static KEEP int mmap_tracking = 0;
 
 /* Mappings are page-aligned; the multiply spreads them over all slots. */
 static inline size_t mmap_slot_of(uintptr_t p)
@@ -105,8 +108,10 @@ static void mmap_tab_grow(void)
 
 static inline void mmap_track(uintptr_t addr, size_t len, MemType mem)
 {
-    if (!mmap_tracking || !addr)
+    if (!__fuzzbiosis_tracking || !addr)
         return;
+    if (!mmap_tab)
+        mmap_tab_init(256);
     if ((mmap_tab_live + 1) * 2 > mmap_tab_cap)
         mmap_tab_grow();
     mmap_tab_insert_raw(addr, len, mem);
@@ -181,7 +186,7 @@ FB_EXPORT int __fuzzbiosis_munmap(void *addr, size_t len)
             mmap_track(a + end, tracked_len - end, MMAP);
         return munmap(addr, len);
     }
-    if (!mmap_tracking)
+    if (!__fuzzbiosis_tracking)
         return munmap(addr, len);
     return 0; /* baseline mapping: keep it, report success */
 }
@@ -205,19 +210,12 @@ FB_EXPORT int __fuzzbiosis_shmdt(const void *addr)
 {
     if (mmap_untrack((uintptr_t)addr, SHM, NULL))
         return shmdt(addr);
-    if (!mmap_tracking)
+    if (!__fuzzbiosis_tracking)
         return shmdt(addr);
     return 0; /* baseline attachment: keep it, report success */
 }
 
 /* ---- control ---------------------------------------------------------- */
-
-FB_EXPORT void __fuzzbiosis_mmap_start(void)
-{
-    if (!mmap_tab)
-        mmap_tab_init(256);
-    mmap_tracking = 1;
-}
 
 FB_EXPORT int __fuzzbiosis_free_open_mmap(void)
 {

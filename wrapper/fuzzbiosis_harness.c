@@ -24,8 +24,8 @@
  *
  *   fuzzbiosis_runtime_init()   once, after afl-fuzz has created the maps:
  *                               trap runtime setup, then the baselines
- *   LLVMFuzzerTestOneInput()    once per input: reset the previous input's
- *                               state, hand the input over, run target_main
+ *   LLVMFuzzerTestOneInput()    once per input: hand the input over, run
+ *                               target_main, then reset its state
  *
  * This replaces the persistent forkserver harness (main + run_persistent):
  * no fork, no SIGSTOP/SIGCONT, no pipes. What stays the same:
@@ -37,9 +37,18 @@
  *   - between inputs: fflush, close the input's files, free its heap and
  *     mappings, restore the globals.
  *
- * The reset runs at the START of each input, not at the end of the previous
- * one: a crash or timeout makes afl-fuzz jump straight back out of the
- * target, so code after target_main never runs for that input.
+ * The reset runs right after target_main returns, also when the target
+ * calls exit() or times out (both jump back to exit_env). A crash makes
+ * afl-fuzz jump straight out of the target, so that reset never runs; the
+ * next input then sees data_reset == 0 and resets first, before it takes
+ * its fd snapshot. The flag is set before each reset, so a reset that
+ * itself crashes is not retried on every following input.
+ *
+ * Tracking: the redirect pass only rewrites the target's own calls, so the
+ * trackers need no per-tracker setup. One switch, turned on once with
+ * __fuzzbiosis_tracking_start() after the global snapshot, keeps out what
+ * the target allocated before (static constructors): that is baseline.
+ * The only per-input step is the fd snapshot.
  *
  * Environment:
  *   FUZZBIOSIS_TARGET_ARGS   arguments for target_main, "@@" = input path
@@ -61,8 +70,7 @@ static KEEP int input_fd = -1;   /* memfd holding the current input  */
 static KEEP char input_path[64];
 static KEEP char **target_argv;
 static KEEP int target_argc;
-static KEEP int ran_once;
-static KEEP int data_reset;
+static KEEP int data_reset; /* 1 = the last input's state was reset */
 
 /* ------------------------------------------------------------------ */
 /* exit() interception (the redirect pass sends the target's calls here) */
@@ -166,22 +174,22 @@ FB_EXPORT void fuzzbiosis_runtime_init(void)
         log_line("fuzzbiosis: failed to set up the global snapshot\n");
         fatal_exit(EXIT_FAILURE);
     }
-    __fuzzbiosis_file_start();
-    __fuzzbiosis_heap_start();
-    __fuzzbiosis_mmap_start();
+    __fuzzbiosis_tracking_start();
 }
 
 /* ------------------------------------------------------------------ */
 /* Per input                                                          */
 /* ------------------------------------------------------------------ */
 
-/* Undo everything the previous input left behind. Same order as the old
-   persistent loop: files, then heap (and mappings), then globals. */
+/* Undo everything the last input left behind: files, then heap, C++ heap
+   and mappings, then globals. Streams are closed before the heap is freed,
+   because a stream may use a heap buffer the target allocated (setvbuf). */
 static void reset_previous_input(void)
 {
     fflush(NULL);
     __fuzzbiosis_close_open_file_handles();
     __fuzzbiosis_free_open_heap();
+    __fuzzbiosis_free_open_cpp_heap();
     __fuzzbiosis_free_open_mmap();
     if (__fuzzbiosis_restore_global())
     {

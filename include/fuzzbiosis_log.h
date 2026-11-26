@@ -18,10 +18,11 @@ extern "C"
 
     extern int __fuzzbiosis_log_on;
 
-    /* Call first in fuzzbiosis_runtime_init. */
+    /* Opens the log. Runs by itself at process start (constructor), before
+     * the first fd snapshot; calling it again does nothing. */
     void __fuzzbiosis_log_init(void);
 
-    /* Call once per input, before the fd snapshot. */
+    /* Call once per input, before the fd snapshot: numbers the lines. */
     void __fuzzbiosis_log_begin_input(void);
 
     void __fuzzbiosis_logf(const char *fmt, ...)

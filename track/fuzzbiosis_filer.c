@@ -9,6 +9,7 @@
 
 #include "fuzzbiosis_filer.h"
 #include "fuzzbiosis_log.h"
+#include "fuzzbiosis_mem_track.h" /* __fuzzbiosis_tracking */
 
 /*
  * Tracks every FILE* the target opens (fopen, fopen64, freopen, freopen64,
@@ -46,10 +47,16 @@
  *   - Deletion by backward shift, so there are no tombstones.
  *   - Reset scans the array, closes every entry and empties its slot.
  *
+ * Tracking is on once __fuzzbiosis_tracking is set (fuzzbiosis_mem_track.c);
+ * streams opened before that (e.g. by the target's static constructors) are
+ * baseline and never closed. The table is created on first use.
+ *
  * Log (fuzzbiosis_log.h): one line per reset that had to close leftover
  * streams or fds, and a line if /proc/self/fd cannot be listed.
  */
+#ifndef KEEP
 #define KEEP __attribute__((section("fuzzbiosis_state")))
+#endif
 #define FB_EXPORT __attribute__((visibility("default")))
 
 typedef struct
@@ -127,7 +134,7 @@ static void ftab_grow(void)
 
 static void track(FILE *f, int is_pipe)
 {
-  if (f == NULL || is_std_stream(f))
+  if (!__fuzzbiosis_tracking || f == NULL || is_std_stream(f))
     return;
   if (!ftab)
     ftab_init(64);
@@ -313,15 +320,6 @@ FB_EXPORT void __fuzzbiosis_snapshot_fds(void)
     FB_LOG("fd snapshot failed (%s): the next reset closes every fd above 2",
            strerror(errno));
   baseline_taken = 1;
-}
-
-void __fuzzbiosis_file_start(void)
-{
-  /* Streams opened before this point (e.g. by the target's one-time setup)
-   * are baseline: forget them so the reset never closes them. */
-  if (ftab)
-    memset(ftab, 0, ftab_cap * sizeof(file_slot));
-  ftab_live = 0;
 }
 
 FB_EXPORT void __fuzzbiosis_keep_fd(int fd)

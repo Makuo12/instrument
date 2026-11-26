@@ -49,6 +49,15 @@
  *     to pile up under heavy malloc/free churn.
  *   - Reset scans the array, frees every entry and zeroes its slot.
  *
+ * Tracking switch: __fuzzbiosis_tracking (defined here) is the one switch
+ * for all trackers (heap, C++ heap, mappings, streams). The pass only
+ * redirects the target's own calls, so nothing else is ever recorded; the
+ * switch only keeps out what the target allocates before the harness is
+ * set up, mainly C++ static constructors and __attribute__((constructor))
+ * functions. Those blocks are baseline: globals point to them, so they
+ * must survive every reset. The harness calls __fuzzbiosis_tracking_start()
+ * once, after the global snapshot. The tables are created on first use.
+ *
  * Log (fuzzbiosis_log.h): one line per reset that had to free leftover
  * blocks, with their number and total usable size.
  */
@@ -63,7 +72,14 @@ static KEEP uintptr_t *tab = NULL;   /* 0 = empty slot */
 static KEEP size_t tab_cap = 0;      /* power of two */
 static KEEP unsigned tab_shift = 64; /* 64 - log2(cap) */
 static KEEP size_t tab_live = 0;
-static KEEP int heap_tracking = 0;
+
+/* The one tracking switch for all trackers; see above. */
+KEEP int __fuzzbiosis_tracking = 0;
+
+void __fuzzbiosis_tracking_start(void)
+{
+  __fuzzbiosis_tracking = 1;
+}
 
 /* Fibonacci hashing: top bits of p * 2^64/phi; pointers are 16-aligned,
    the multiply spreads them over all slots. */
@@ -112,8 +128,10 @@ static void tab_grow(void)
 
 static inline void track_heap(void *p)
 {
-  if (!heap_tracking || p == NULL)
+  if (!__fuzzbiosis_tracking || p == NULL)
     return;
+  if (!tab)
+    tab_init(1024);
   if ((tab_live + 1) * 2 > tab_cap)
     tab_grow();
   tab_insert_raw((uintptr_t)p);
@@ -293,13 +311,6 @@ ssize_t __fuzzbiosis_getline(char **lp, size_t *n, FILE *f)
 }
 
 /* ---- control ---------------------------------------------------------- */
-
-void __fuzzbiosis_heap_start(void)
-{
-  if (!tab)
-    tab_init(1024);
-  heap_tracking = 1;
-}
 
 int __fuzzbiosis_free_open_heap(void)
 {
