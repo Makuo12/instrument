@@ -61,6 +61,7 @@ static KEEP char input_path[64];
 static KEEP char **target_argv;
 static KEEP int target_argc;
 static KEEP int ran_once;
+static KEEP int data_reset;
 
 /* ------------------------------------------------------------------ */
 /* exit() interception (the redirect pass sends the target's calls here) */
@@ -164,8 +165,7 @@ FB_EXPORT void fuzzbiosis_runtime_init(void)
         log_line("fuzzbiosis: failed to set up the global snapshot\n");
         fatal_exit(EXIT_FAILURE);
     }
-
-    __fuzzbiosis_snapshot_fds();
+    __fuzzbiosis_file_start();
     __fuzzbiosis_heap_start();
     __fuzzbiosis_mmap_start();
 }
@@ -191,9 +191,12 @@ static void reset_previous_input(void)
 
 FB_EXPORT int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size)
 {
-    if (ran_once)
+    if (!data_reset)
+    {
+        data_reset = 1; /* first: a reset that crashes is not retried */
         reset_previous_input();
-    ran_once = 1;
+    }
+    data_reset = 0;
 
     /* Replace the input file's contents. */
     if (ftruncate(input_fd, 0) ||
@@ -204,11 +207,14 @@ FB_EXPORT int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size)
     }
 
     optind = 0; /* glibc: also reinitializes getopt's internal state */
-
+    __fuzzbiosis_log_begin_input();
+    __fuzzbiosis_snapshot_fds();
     /* savemask = 1 as before: if the target changed its signal mask and then
        called exit(), the jump restores it. */
     if (sigsetjmp(exit_env, 1) == 0)
         target_main(target_argc, target_argv);
+    reset_previous_input();
+    data_reset = 1;
 
     return 0;
 }

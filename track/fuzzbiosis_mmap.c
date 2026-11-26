@@ -9,6 +9,7 @@
 #include <sys/types.h>
 
 #include "fuzzbiosis_mem_track.h"
+#include "fuzzbiosis_log.h"
 
 /*
  * Tracks memory mappings created during one persistent iteration and
@@ -26,6 +27,9 @@
  * Must NOT be compiled with the FuzzbiosisRedirect pass: mmap/munmap here
  * go straight to libc. State lives in the fuzzbiosis_state section (KEEP),
  * outside the global snapshot.
+ *
+ * Log (fuzzbiosis_log.h): one line per reset that had to release leftover
+ * mappings, with their number and total length.
  */
 #define FB_EXPORT __attribute__((visibility("default")))
 
@@ -220,9 +224,11 @@ FB_EXPORT int __fuzzbiosis_free_open_mmap(void)
     int count = (int)mmap_tab_live;
     if (!mmap_tab_live)
         return 0;
+    size_t bytes = 0;
     for (size_t i = 0; i < mmap_tab_cap; i++)
         if (mmap_tab[i].addr)
         {
+            bytes += mmap_tab[i].len;
             if (mmap_tab[i].mem == SHM)
                 shmdt((void *)mmap_tab[i].addr);
             else
@@ -232,5 +238,6 @@ FB_EXPORT int __fuzzbiosis_free_open_mmap(void)
             mmap_tab[i].mem = MMAP;
         }
     mmap_tab_live = 0;
+    FB_LOG("reset: released %d leftover mapping(s), %zu bytes", count, bytes);
     return count;
 }

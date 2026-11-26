@@ -3,6 +3,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include "global.h"
+#include "fuzzbiosis_log.h"
 
 /*
  * Linux-only global snapshot/restore.
@@ -16,6 +17,8 @@
  * This file is runtime code: it must NOT be built with the redirect pass.
  * So its malloc is libc's own, never tracked by fuzzbiosis_mem_track.c,
  * and its own globals never land in __cls_glob.
+ *
+ * Log (fuzzbiosis_log.h): the snapshot's size at setup, and setup errors.
  */
 #ifdef __cplusplus
 extern "C"
@@ -52,6 +55,7 @@ extern "C"
 
     if (!start || start == stop)
     {
+      FB_LOG("global snapshot failed: __cls_glob is missing or empty");
       fprintf(stderr, "Error: section __cls_glob is missing or empty\n");
       return 1;
     }
@@ -64,6 +68,7 @@ extern "C"
     char *buf = (char *)malloc(size);
     if (!buf)
     {
+      FB_LOG("global snapshot failed: malloc of %zu bytes", size);
       perror("global snapshot malloc");
       return 1;
     }
@@ -72,6 +77,7 @@ extern "C"
     snapshot = buf;
     snapshot_size = size;
     ready = 1;
+    FB_LOG("global snapshot: %zu bytes", size);
     return 0;
   }
 

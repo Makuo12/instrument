@@ -22,7 +22,6 @@ extern "C"
      * tracking after the target's setup, like __fuzzbiosis_heap_start; on reset
      * release the iteration's leftovers (munmap or shmdt). Returns the number
      * of mappings released. */
-    void __fuzzbiosis_mmap_start(void);
     int __fuzzbiosis_free_open_mmap(void);
 
 #ifdef __cplusplus

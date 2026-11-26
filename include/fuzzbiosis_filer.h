@@ -21,6 +21,7 @@ void __fuzzbiosis_keep_fd(int fd);
  * every descriptor that is not in the baseline. Call before
  * __fuzzbiosis_free_open_heap() and the global restore. */
 void __fuzzbiosis_close_open_file_handles(void);
+void __fuzzbiosis_file_start(void);
 
 #ifdef __cplusplus
 }
