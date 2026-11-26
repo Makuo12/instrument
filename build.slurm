@@ -190,7 +190,7 @@ echo "Disassembling bitcode to LLVM IR"
 # The objects stay in output/: rebuilds bundle them (DE_LINK_EXTRA).  #
 # ------------------------------------------------------------------ #
 echo "Building closure runtime"
-for f in global filer mem_track mmap; do
+for f in global filer mem_track mmap log; do
     if [[ $f = "mem_track" ]]; then
         "$BIN_PATH/clang++" -O2 -funroll-loops -I "$wrap/include" \
             -c "$wrap/track/fuzzbiosis_$f.cpp" -o "$OUT/fuzzbiosis_cpp_$f.o"
