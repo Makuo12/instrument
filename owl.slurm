@@ -201,6 +201,7 @@ run_one() {
         : > "$META_DATA_FILE"; : > "$LOOP_THRESHOLD_FILE"
         export OUTPUT_HOME="$output"               # per-run copy: rebuilds stay private
         export DE_EDGE_MAX=4000
+        export AFL_MAP_SIZE=65536
         export DE_IR_FILE="fuzzbiosis.ll"          # relative to OUTPUT_HOME
         export DE_CLANGXX="$(llvm-config --bindir)/clang++"   # same clang as the build
         # Runtime objects every rebuilt libtarget.a must contain. The link
