@@ -10,24 +10,51 @@
 #SBATCH --output=./logs/build-%j.log
 #SBATCH --error=./logs/build-%j.log
 
-# Fuzzbiosis build: the target (pdftotext) linked into afl-fuzz.
+# Builds the target (pdftotext) three ways, all from one whole-program
+# bitcode and all with the same edge/loop traps:
 #
-#   whole-program bitcode --[fuzzbiosis-redirect]--> fuzzbiosis.ll
-#       (rename main, gather globals into __cls_glob, redirect libc calls)
-#   fuzzbiosis.ll --[edge]--> fuzzbiosis.ll with traps
-#   --[codegen only]--> fuzzbiosis_target.o
-#   fuzzbiosis_target.o + fuzzbiosis.o (harness, trap runtime)
-#                       + track.o (closure runtime) --> libtarget.a
-#   libtarget.a --[make afl-fuzz in the patched AFL++]--> afl-fuzz
+#   1. ipc_forkserver.elf   fork server, fresh process per input
+#        bitcode --[fuzzbiosis-rename]--> --[edge]--> + shared.bc
+#                + forkserver.bc --> ipc_forkserver.elf
+#      Only main is renamed: no state reset is needed, so no redirection,
+#      no __cls_glob and no closure runtime.
+#
+#   2. ipc_persisent.elf    persistent fork server, many inputs per child
+#        bitcode --[fuzzbiosis-redirect]--> --[edge]--> + shared.bc
+#                + persistent.bc + track.o --> ipc_persisent.elf
+#      Rename main, gather globals into __cls_glob, redirect libc calls
+#      (malloc, fopen, exit, operator new, ...) to the closure runtime.
+#
+#   3. afl-fuzz (Fuzzbiosis) in-process, no IPC
+#        bitcode --[fuzzbiosis-redirect]--> --[edge]--> fuzzbiosis_target.o
+#        fuzzbiosis_target.o + fuzzbiosis.o (in-process harness, trap
+#        runtime) + track.o --> libtarget.a --[make in patched AFL++]-->
+#        afl-fuzz with the target linked in
+#
+#   2 and 3 share the same redirected IR. 1 and 2 use the fork-based trap
+#   runtime (wrapper/shared.c: MAP_SHARED text so patches survive forks);
+#   3 uses the in-process one (wrapper/fuzzbiosis_shared.c: mprotect).
+#
+# Two different afl-fuzz binaries, from two branches of the patched AFL++:
+#   $AFLPP      branch $FB_BRANCH (fuzzbiosis): afl-fuzz with the target
+#               linked in, for (3). Default $wrap/../AFLplusplus (the run
+#               scripts expect it there).
+#   $AFLPP_IPC  branch $IPC_BRANCH (fuzzer): a plain afl-fuzz that drives
+#               (1) and (2) over the fork-server pipes. Default
+#               $wrap/../AFLplusplus-fuzzer, created as a git worktree of
+#               $AFLPP if missing (or point it at a separate clone).
+# Separate directories, not one checkout switched between branches: the
+# Fuzzbiosis afl-fuzz relinks itself during fuzzing from $AFLPP/src/fb-*.o,
+# so $AFLPP must stay on $FB_BRANCH, with its objects, while campaigns run.
 #
 # $wrap is the instrumentation dir (passes, wrapper/, src/, targets/,
-# fuzzbiosis-archive.sh); $AFLPP is the patched AFL++ checkout, by default the sibling
-# $wrap/../AFLplusplus (the run scripts expect it there too).
+# fuzzbiosis-archive.sh).
 # The run scripts copy $wrap/output: de-instrumentation rebuilds from it.
 #
 # Usage: sbatch build.slurm arc      (local: ./build.slurm, from $wrap)
 #   SUT=rerun        also rebuild xpdf and extract its bitcode first
 #   TARGET_LIBS=...  libraries pdftotext needs (default -lstdc++)
+#   AFLPP=, AFLPP_IPC=, FB_BRANCH=, IPC_BRANCH=   see above
 
 # -o pipefail: a failing command in a pipe (e.g. cmake ... | cat) fails the script.
 # Not using -u because Lmod's `module load` references unset variables.
@@ -60,13 +87,53 @@ fi
 
 chmod +x $wrap/fuzzbiosis-archive.sh
 
-# The patched AFL++ checkout: afl-fuzz and its GNUmakefile.
+# ------------------------------------------------------------------ #
+# The two AFL++ checkouts, each on its branch. Done first, so a wrong #
+# branch or a dirty tree fails the job before the long build steps.  #
+# ------------------------------------------------------------------ #
+: "${FB_BRANCH:=fuzzbiosis}"
+: "${IPC_BRANCH:=fuzzer}"
+
 AFLPP="${AFLPP:-$wrap/../AFLplusplus}"
 AFLPP="$(cd "$AFLPP" 2>/dev/null && pwd)" \
     || { echo "ERROR: patched AFL++ checkout not found (set AFLPP)" >&2; exit 1; }
+AFLPP_IPC="${AFLPP_IPC:-$(dirname "$AFLPP")/AFLplusplus-fuzzer}"
+
+# Put checkout $1 on branch $2. Refuses if tracked files are modified:
+# git checkout would otherwise carry the edits over to the other branch
+# without a word. Untracked build outputs (*.o, afl-fuzz) do not count.
+checkout_branch() {
+    local dir=$1 branch=$2
+    if [ -n "$(git -C "$dir" status --porcelain --untracked-files=no)" ]; then
+        echo "ERROR: $dir has uncommitted changes; commit or stash them before" \
+             "switching to $branch" >&2
+        git -C "$dir" status --short --untracked-files=no >&2
+        exit 1
+    fi
+    git -C "$dir" checkout --quiet "$branch" \
+        || { echo "ERROR: cannot check out branch $branch in $dir" >&2; exit 1; }
+    [ "$(git -C "$dir" rev-parse --abbrev-ref HEAD)" = "$branch" ] \
+        || { echo "ERROR: $dir is not on $branch after checkout" >&2; exit 1; }
+    echo "$dir: $branch @ $(git -C "$dir" rev-parse --short HEAD)"
+}
+
+checkout_branch "$AFLPP" "$FB_BRANCH"
+
+if [ ! -e "$AFLPP_IPC" ]; then
+    echo "Creating $AFLPP_IPC as a worktree of $AFLPP ($IPC_BRANCH)"
+    git -C "$AFLPP" worktree add "$AFLPP_IPC" "$IPC_BRANCH" \
+        || { echo "ERROR: cannot create a worktree for $IPC_BRANCH (set AFLPP_IPC)" >&2; exit 1; }
+fi
+AFLPP_IPC="$(cd "$AFLPP_IPC" && pwd)"
+[ "$AFLPP_IPC" != "$AFLPP" ] \
+    || { echo "ERROR: AFLPP and AFLPP_IPC must be different directories" >&2; exit 1; }
+checkout_branch "$AFLPP_IPC" "$IPC_BRANCH"
+
 for f in GNUmakefile src/afl-inproc.c src/afl-fuzz-restart.c; do
-    [ -e "$AFLPP/$f" ] || { echo "ERROR: $AFLPP/$f missing" >&2; exit 1; }
+    [ -e "$AFLPP/$f" ] || { echo "ERROR: $AFLPP/$f missing (is $FB_BRANCH the Fuzzbiosis branch?)" >&2; exit 1; }
 done
+[ -e "$AFLPP_IPC/GNUmakefile" ] \
+    || { echo "ERROR: $AFLPP_IPC/GNUmakefile missing" >&2; exit 1; }
 # The archive tool lives in the instrumentation dir.
 [ -x "$wrap/fuzzbiosis-archive.sh" ] \
     || { echo "ERROR: $wrap/fuzzbiosis-archive.sh missing or not executable" >&2; exit 1; }
@@ -152,6 +219,12 @@ for f in fuzzbiosis_shared fuzzbiosis_harness; do
         -c "$wrap/wrapper/$f.c" -o "$OUT/$f.o"
 done
 
+echo "Building harness bitcode for normal fuzzers that are not fuzzbiosis"
+for f in shared forkserver persistent; do
+    "$BIN_PATH/clang" -O2 -funroll-loops -I "$wrap/include" \
+        -c -emit-llvm "$wrap/wrapper/$f.c" -o "$OUT/$f.bc"
+done
+
 "$BIN_PATH/clang++" -r -o "$OUT/fuzzbiosis.o" "$OUT/fuzzbiosis_harness.o" "$OUT/fuzzbiosis_shared.o"
 
 # ------------------------------------------------------------------ #
@@ -171,19 +244,40 @@ echo "Building de-instrumentation tool"
     $($LLVM_CONFIG --system-libs) $PERF_FLAGS
 
 # ------------------------------------------------------------------ #
-# IR pass: fuzzbiosis-redirect renames main -> target_main, gathers   #
+# IR passes. fuzzbiosis-rename only renames main -> target_main.     #
+# fuzzbiosis-redirect renames main -> target_main, gathers            #
 # the target's globals into __cls_glob, and redirects libc/C++ calls  #
 # (malloc, fopen, exit, operator new, ...) to the closure runtime.    #
 # Applied to the stored IR: the codegen below (and every rebuild)     #
 # uses -disable-llvm-passes, which also skips pass plugins.           #
 # ------------------------------------------------------------------ #
+# (1) fork server: rename main only. (2) persistent and (3) in-process: the
+# full redirect; they need the same IR, so run it once and copy.
 "$BIN_PATH/opt" \
     -load-pass-plugin="$wrap/build/Fuzzbiosis.so" \
     -passes="fuzzbiosis-redirect" \
     "$OUT/whole_program.bc" -o "$OUT/fuzzbiosis.bc"
+cp "$OUT/fuzzbiosis.bc" "$OUT/ipc_persisent.bc"
+"$BIN_PATH/opt" \
+    -load-pass-plugin="$wrap/build/Fuzzbiosis.so" \
+    -passes="fuzzbiosis-rename" \
+    "$OUT/whole_program.bc" -o "$OUT/ipc_forkserver.bc"
 
 echo "Disassembling bitcode to LLVM IR"
 "$BIN_PATH/llvm-dis" "$OUT/fuzzbiosis.bc" -o "$OUT/fuzzbiosis.ll"
+"$BIN_PATH/llvm-dis" "$OUT/ipc_persisent.bc" -o "$OUT/ipc_persisent.ll"
+"$BIN_PATH/llvm-dis" "$OUT/ipc_forkserver.bc" -o "$OUT/ipc_forkserver.ll"
+
+# The redirect must have caught every call: a leftover declaration of one of
+# these means the target would bypass the reset (or, for exit, end the
+# process: in-process that is afl-fuzz itself).
+if grep -E '^declare .*@(malloc|calloc|realloc|free|exit|_exit|_Exit|fopen|_Znwm|_ZdlPv|mmap)\(' \
+        "$OUT/fuzzbiosis.ll"; then
+    echo "ERROR: fuzzbiosis.ll still declares the libc functions above (redirect pass not applied?)" >&2
+    exit 1
+fi
+grep -q '^define .*@target_main(' "$OUT/ipc_forkserver.ll" \
+    || { echo "ERROR: ipc_forkserver.ll has no target_main (rename pass not applied?)" >&2; exit 1; }
 
 # ------------------------------------------------------------------ #
 # Closure runtime -> track.o. Built WITHOUT the redirect pass, with   #
@@ -209,6 +303,8 @@ RUNTIME=("$OUT/fuzzbiosis_global.o" "$OUT/fuzzbiosis_filer.o" "$OUT/fuzzbiosis_l
 # ------------------------------------------------------------------ #
 echo "Instrumenting"
 "$OUT/edge" "$OUT/fuzzbiosis.ll" "$OUT/fuzzbiosis.ll"
+"$OUT/edge" "$OUT/ipc_persisent.ll" "$OUT/ipc_persisent.ll"
+"$OUT/edge" "$OUT/ipc_forkserver.ll" "$OUT/ipc_forkserver.ll"
 
 # ------------------------------------------------------------------ #
 # Target object: code generation only. Must match stage 2 of the      #
@@ -226,6 +322,7 @@ echo "Compiling the instrumented IR"
 echo "Building libtarget.a"
 "$wrap/fuzzbiosis-archive.sh" -o "$OUT/libtarget.a" \
     "$OUT/fuzzbiosis_target.o" "$OUT/fuzzbiosis.o" "$OUT/track.o"
+
 
 # ------------------------------------------------------------------ #
 # afl-fuzz with the target linked in. The non-PIE / image-base flags  #
@@ -264,4 +361,98 @@ nm "$AFLPP/afl-fuzz" | grep " T LLVMFuzzerTestOneInput$" >/dev/null \
 [ -x "$AFLPP/afl-fuzz-relink.sh" ] \
     || { echo "ERROR: $AFLPP/afl-fuzz-relink.sh was not generated" >&2; exit 1; }
 
-echo "Done: $AFLPP/afl-fuzz with the target linked in; rebuild inputs in $OUT"
+# ------------------------------------------------------------------ #
+# afl-fuzz for (1) and (2): plain build of the $IPC_BRANCH branch.    #
+# Clean first for the same reasons as above. Its config.h must agree  #
+# with $wrap/include/config.h (map sizes, SHM_ID) like $AFLPP's does. #
+# ------------------------------------------------------------------ #
+echo "Building afl-fuzz (fork server, $IPC_BRANCH) in $AFLPP_IPC"
+rm -f "$AFLPP_IPC"/src/*.o "$AFLPP_IPC/afl-fuzz"
+make -C "$AFLPP_IPC" afl-fuzz NO_PYTHON=1 NO_NYX=1 CC="$(command -v gcc)"
+
+[ -x "$AFLPP_IPC/afl-fuzz" ] \
+    || { echo "ERROR: $AFLPP_IPC/afl-fuzz was not built" >&2; exit 1; }
+if nm "$AFLPP_IPC/afl-fuzz" | grep " T LLVMFuzzerTestOneInput$" >/dev/null; then
+    echo "ERROR: $AFLPP_IPC/afl-fuzz has a target linked in: wrong branch?" >&2
+    exit 1
+fi
+
+# ------------------------------------------------------------------ #
+# (2) Persistent fork server: redirected target + persistent harness  #
+# + closure runtime (track.o resets heap, files, mappings, globals    #
+# between the inputs a child runs). No --wrap: the redirect pass      #
+# already sent the target's calls, exit() included, to the runtime.   #
+# ------------------------------------------------------------------ #
+echo "Building ipc_persisent"
+# shellcheck disable=SC2086
+"$BIN_PATH/clang++" $PERF_FLAGS -Xclang -disable-llvm-passes \
+    "$OUT/ipc_persisent.ll" "$OUT/shared.bc" "$OUT/persistent.bc" "$OUT/track.o" \
+    "${LINK_FLAGS[@]}" $TARGET_LIBS \
+    -o "$OUT/ipc_persisent.elf"
+
+# ------------------------------------------------------------------ #
+# (1) Fork server: rename-only target + fork-server harness. A fresh  #
+# process per input, so no closure runtime: the target calls the     #
+# real malloc/fopen/exit.                                             #
+# ------------------------------------------------------------------ #
+echo "Building ipc_forkserver"
+# shellcheck disable=SC2086
+"$BIN_PATH/clang++" $PERF_FLAGS -Xclang -disable-llvm-passes \
+    "$OUT/ipc_forkserver.ll" "$OUT/shared.bc" "$OUT/forkserver.bc" \
+    "${LINK_FLAGS[@]}" $TARGET_LIBS \
+    -o "$OUT/ipc_forkserver.elf"
+
+# ------------------------------------------------------------------ #
+# De-instrumentation settings for (1) and (2). afl-fuzz (fuzzer       #
+# branch, afl-fuzz-deinstr.c) relinks the target during fuzzing with  #
+# DE_CLANGXX + PERF_FLAGS + -disable-llvm-passes + DE_IR_FILE +       #
+# DE_LINK_EXTRA + -no-pie [+ arc flags]: the same link as above, so   #
+# write it down here instead of repeating it in the run scripts.      #
+# $OUTPUT_HOME stays literal: the run script sets it to the           #
+# campaign's own copy of output/ and then sources the file.           #
+# ------------------------------------------------------------------ #
+write_deinstr_env() { # name harness-files...
+    local name=$1; shift
+    local extra="" f
+    for f in "$@"; do extra="$extra \$OUTPUT_HOME/$f"; done
+    {
+        echo "# Generated by build.slurm: de-instrumentation for $name.elf"
+        echo "# Usage: export OUTPUT_HOME=<campaign copy of output>; source this"
+        echo "export DE_IR_FILE='$name.ll'"
+        echo "export DE_CLANGXX='$BIN_PATH/clang++'"
+        echo "export DE_LINK_EXTRA=\"${extra# } $TARGET_LIBS\""
+        if [[ "$BUILD_MODE" = arc ]]; then
+            echo "export DE_EDGE_ARC=1"
+            echo "export BASE_ADDRESS='$BASE_ADDRESS'"
+        else
+            echo "unset DE_EDGE_ARC"
+        fi
+    } > "$OUT/$name.deinstr.env"
+}
+BUILD_MODE="${1:-local}"
+write_deinstr_env ipc_forkserver shared.bc forkserver.bc
+write_deinstr_env ipc_persisent  shared.bc persistent.bc track.o
+
+# ------------------------------------------------------------------ #
+# Sanity checks: fail the build now rather than at fuzzing time       #
+# ------------------------------------------------------------------ #
+# (objdump/grep -a read everything first: see the nm note above.)
+for bin in "$OUT/ipc_persisent.elf" "$AFLPP/afl-fuzz"; do
+    objdump -h "$bin" | grep "__cls_glob" >/dev/null \
+        || { echo "ERROR: no __cls_glob section in $bin (globals pass did not run)" >&2; exit 1; }
+done
+if objdump -h "$OUT/ipc_forkserver.elf" | grep "__cls_glob" >/dev/null; then
+    echo "ERROR: ipc_forkserver.elf has __cls_glob: it was built from redirected IR" >&2
+    exit 1
+fi
+grep -a "##SIG_AFL_PERSISTENT##" "$OUT/ipc_persisent.elf" >/dev/null \
+    || { echo "ERROR: persistent-mode marker missing in ipc_persisent.elf" >&2; exit 1; }
+if grep -a "##SIG_AFL_PERSISTENT##" "$OUT/ipc_forkserver.elf" >/dev/null; then
+    echo "ERROR: ipc_forkserver.elf carries the persistent-mode marker" >&2
+    exit 1
+fi
+
+echo "Done:"
+echo "  (1) fork server:        $AFLPP_IPC/afl-fuzz ... -- $OUT/ipc_forkserver.elf @@"
+echo "  (2) persistent server:  $AFLPP_IPC/afl-fuzz ... -- $OUT/ipc_persisent.elf @@"
+echo "  (3) in-process:         $AFLPP/afl-fuzz (target linked in; libtarget.a in $OUT)"
