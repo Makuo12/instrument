@@ -147,11 +147,12 @@ cmake --build "$wrap/build" -j"$(nproc)"
 # ...), which must match AFL++'s so the maps agree.                   #
 # ------------------------------------------------------------------ #
 echo "Building harness and trap runtime"
-for f in shared fuzzbiosis_harness; do
+for f in fuzzbiosis_shared fuzzbiosis_harness; do
     "$BIN_PATH/clang" -O2 -funroll-loops -I "$wrap/include" \
         -c "$wrap/wrapper/$f.c" -o "$OUT/$f.o"
 done
-"$BIN_PATH/clang++" -r -o "$OUT/fuzzbiosis.o" "$OUT/fuzzbiosis_harness.o" "$OUT/shared.o"
+
+"$BIN_PATH/clang++" -r -o "$OUT/fuzzbiosis.o" "$OUT/fuzzbiosis_harness.o" "$OUT/fuzzbiosis_shared.o"
 
 # ------------------------------------------------------------------ #
 # Instrumentation and de-instrumentation tools                        #
