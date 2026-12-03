@@ -240,28 +240,33 @@ void insertCounterGuard(BasicBlock *HeaderBB, GlobalVariable *CounterArr,
     // resolves to the address of the 0xcc byte, same mechanism as every
     // other trap site, just under a different label number since "1"
     // was taken here.
-    std::string AsmStr =
-        "movl $0, %eax\n\t" // was: movl ($0), %eax
-        ".byte 0x3d, 0x01, 0x00, 0x00, 0x00\n\t"
-        "jle 1f\n\t"
-        "2:\n\t"
-        ".byte 0xcc\n\t"
-        ".byte 0x90, 0x90, 0x90, 0x90\n\t"
+    std::string AsmIntelStr =
+        "mov eax, $0\n\t"
+        ".byte 0x3d, 0x01, 0x00, 0x00, 0x00\n\t" // cmp eax, 1 (always 5 bytes)
+        "jle .Lskip${:uid}\n\t"
+        ".Ltrap${:uid}:\n\t"
+        "int3\n\t"
+        "nop\n\t"
+        "nop\n\t"
+        "nop\n\t"
+        "nop\n\t"
         ".byte " +
         std::to_string(b0) + ", " + std::to_string(b1) + ", " +
-        std::to_string(b2) + ", " + std::to_string(b3) + "\n\t" +
-        ".pushsection __traps,\"aw\",@progbits\n\t"
-        ".balign 8\n\t"
-        ".quad 2b\n\t"
-        ".popsection\n\t"
-        "1:\n\t"
-        "addl $$1, %eax\n\t"
-        "movl %eax, $0\n\t"; // was: movl %eax, ($0)
+        std::to_string(b2) + ", " + std::to_string(b3) + "\n\t"
+                                                        ".pushsection __traps,\"aw\",@progbits\n\t"
+                                                        ".balign 8\n\t"
+                                                        ".quad .Ltrap${:uid}\n\t"
+                                                        ".popsection\n\t"
+                                                        ".Lskip${:uid}:\n\t"
+                                                        "add eax, 1\n\t"
+                                                        "mov $0, eax\n\t";
 
     InlineAsm *IA = InlineAsm::get(
-        AsmFTy, AsmStr,
-        /*Constraints=*/"*m,~{eax},~{flags},~{memory}", // was: r,~{eax},~{cc},~{memory}
-        /*hasSideEffects=*/true);
+        AsmFTy, AsmIntelStr,
+        "*m,~{eax},~{flags},~{memory}",
+        /*hasSideEffects=*/true,
+        /*isAlignStack=*/false,
+        InlineAsm::AD_Intel);
 
     Value *SlotPtr = Builder.CreateInBoundsGEP(
         CounterArr->getValueType(), CounterArr,

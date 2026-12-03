@@ -10,30 +10,42 @@
 #SBATCH --output=./logs/build-%j.log
 #SBATCH --error=./logs/build-%j.log
 
-# Builds the target (pdftotext) three ways, all from one whole-program
-# bitcode and all with the same edge/loop traps:
+# Builds the targets for the nine fuzzer variants, all from one
+# whole-program bitcode (pdftotext). Coverage levels of the trap probes
+# (src/Instrumentation.cc, "edge -c <level>"):
+#   block   basic blocks
+#   edge    blocks + edges
+#   all     blocks + edges + hit counts (loop buckets)
 #
-#   1. ipc_forkserver.elf   fork server, fresh process per input
-#        bitcode --[fuzzbiosis-rename]--> --[edge]--> + shared.bc
-#                + forkserver.bc --> ipc_forkserver.elf
-#      Only main is renamed: no state reset is needed, so no redirection,
-#      no __cls_glob and no closure runtime.
+#   Variant                                        Built here           afl-fuzz
+#   1  CGT blocks, fork server                     ipc_forkserver_block  fuzzer
+#   2  CGT blocks w/ de-instr, fork server         ipc_forkserver_block  fuzzer
+#   3  CGT blocks+edges, fork server               ipc_forkserver_edge   fuzzer
+#   4  CGT blocks+edges w/ de-instr, fork server   ipc_forkserver_edge   fuzzer
+#   5  CGT blocks+edges+hits, fork server          ipc_forkserver_all    fuzzer
+#   6  CGT blocks+edges+hits w/ de-instr, fsrv     ipc_forkserver_all    fuzzer
+#   7  re-entrant (persistent fork server, IPC)    ipc_persisent         fuzzer
+#   8  re-entrant in a single process              (in afl-fuzz)         fuzzbiosis
+#   9  Fuzzbiosis                                  (in afl-fuzz)         fuzzbiosis
 #
-#   2. ipc_persisent.elf    persistent fork server, many inputs per child
-#        bitcode --[fuzzbiosis-redirect]--> --[edge]--> + shared.bc
-#                + persistent.bc + track.o --> ipc_persisent.elf
-#      Rename main, gather globals into __cls_glob, redirect libc calls
-#      (malloc, fopen, exit, operator new, ...) to the closure runtime.
+# With and without de-instrumentation use the SAME binary: de-instrumentation
+# is switched on at run time by the settings in <target>.deinstr.env (the
+# run script sources it, or leaves it out). Likewise 8 and 9 are the same
+# afl-fuzz; 8 runs it without the de-instrumentation settings.
 #
-#   3. afl-fuzz (Fuzzbiosis) in-process, no IPC
-#        bitcode --[fuzzbiosis-redirect]--> --[edge]--> fuzzbiosis_target.o
-#        fuzzbiosis_target.o + fuzzbiosis.o (in-process harness, trap
-#        runtime) + track.o --> libtarget.a --[make in patched AFL++]-->
-#        afl-fuzz with the target linked in
-#
-#   2 and 3 share the same redirected IR. 1 and 2 use the fork-based trap
-#   runtime (wrapper/shared.c: MAP_SHARED text so patches survive forks);
-#   3 uses the in-process one (wrapper/fuzzbiosis_shared.c: mprotect).
+#   1-6  bitcode --[fuzzbiosis-rename]--> --[edge -c LEVEL]--> + shared.bc
+#                + forkserver.bc --> ipc_forkserver_LEVEL.elf
+#        Fresh process per input: only main is renamed, no state reset.
+#   7    bitcode --[fuzzbiosis-redirect]--> --[edge -c REENTRANT_COV]-->
+#                + shared.bc + persistent.bc + track.o --> ipc_persisent.elf
+#   8,9  bitcode --[fuzzbiosis-redirect]--> --[edge -c REENTRANT_COV]-->
+#                fuzzbiosis_target.o + fuzzbiosis.o + track.o --> libtarget.a
+#                --[make in patched AFL++]--> afl-fuzz with the target in it
+#   7-9 keep the state tracking (heap, C++ heap, mappings, files, globals,
+#   exit) and share one redirected, instrumented IR, so they differ only in
+#   IPC (7 vs 8) and de-instrumentation (8 vs 9). 1-7 use the fork-based trap
+#   runtime (wrapper/shared.c), 8-9 the in-process one
+#   (wrapper/fuzzbiosis_shared.c).
 #
 # Two different afl-fuzz binaries, from two branches of the patched AFL++:
 #   $AFLPP      branch $FB_BRANCH (fuzzbiosis): afl-fuzz with the target
@@ -55,6 +67,8 @@
 #   SUT=rerun        also rebuild xpdf and extract its bitcode first
 #   TARGET_LIBS=...  libraries pdftotext needs (default -lstdc++)
 #   AFLPP=, AFLPP_IPC=, FB_BRANCH=, IPC_BRANCH=   see above
+#   FSRV_COVS="block edge all"   coverage levels for the fork-server targets
+#   REENTRANT_COV=all            coverage level for 7, 8 and 9
 
 # -o pipefail: a failing command in a pipe (e.g. cmake ... | cat) fails the script.
 # Not using -u because Lmod's `module load` references unset variables.
@@ -147,6 +161,16 @@ done
 # -l... from $BUILD/xpdf/CMakeFiles/pdftotext.dir/link.txt into this
 # (e.g. TARGET_LIBS="-lstdc++ -lpthread -lz").
 : "${TARGET_LIBS:=-lstdc++}"
+
+# Coverage levels (see the header).
+: "${FSRV_COVS:=block edge all}"
+: "${REENTRANT_COV:=all}"
+for lvl in $FSRV_COVS $REENTRANT_COV; do
+    case "$lvl" in
+        block|edge|all) ;;
+        *) echo "ERROR: unknown coverage level '$lvl' (block, edge or all)" >&2; exit 1 ;;
+    esac
+done
 
 PERF_FLAGS="-O3 -funroll-loops -DNDEBUG -fno-stack-protector -fomit-frame-pointer -fno-semantic-interposition -fvisibility=hidden"
 
@@ -251,8 +275,9 @@ echo "Building de-instrumentation tool"
 # Applied to the stored IR: the codegen below (and every rebuild)     #
 # uses -disable-llvm-passes, which also skips pass plugins.           #
 # ------------------------------------------------------------------ #
-# (1) fork server: rename main only. (2) persistent and (3) in-process: the
-# full redirect; they need the same IR, so run it once and copy.
+# 1-6 fork server: rename main only (one IR, instrumented per level below).
+# 7-9 re-entrant: the full redirect; they need the same IR, so run it once
+# and copy.
 "$BIN_PATH/opt" \
     -load-pass-plugin="$wrap/build/Fuzzbiosis.so" \
     -passes="fuzzbiosis-redirect" \
@@ -301,10 +326,15 @@ RUNTIME=("$OUT/fuzzbiosis_global.o" "$OUT/fuzzbiosis_filer.o" "$OUT/fuzzbiosis_l
 # Insert traps (after the redirect pass, so no probe state is swept   #
 # into the __cls_glob snapshot region)                                #
 # ------------------------------------------------------------------ #
-echo "Instrumenting"
-"$OUT/edge" "$OUT/fuzzbiosis.ll" "$OUT/fuzzbiosis.ll"
-"$OUT/edge" "$OUT/ipc_persisent.ll" "$OUT/ipc_persisent.ll"
-"$OUT/edge" "$OUT/ipc_forkserver.ll" "$OUT/ipc_forkserver.ll"
+echo "Instrumenting (7-9: $REENTRANT_COV; fork server: $FSRV_COVS)"
+"$OUT/edge" -c "$REENTRANT_COV" "$OUT/fuzzbiosis.ll" "$OUT/fuzzbiosis.ll"
+"$OUT/edge" -c "$REENTRANT_COV" "$OUT/ipc_persisent.ll" "$OUT/ipc_persisent.ll"
+for lvl in $FSRV_COVS; do
+    "$OUT/edge" -c "$lvl" "$OUT/ipc_forkserver.ll" "$OUT/ipc_forkserver_$lvl.ll"
+done
+# Only the instrumented copies are used from here on; keeping the
+# uninstrumented one around would invite linking it by mistake.
+rm -f "$OUT/ipc_forkserver.ll"
 
 # ------------------------------------------------------------------ #
 # Target object: code generation only. Must match stage 2 of the      #
@@ -378,7 +408,7 @@ if nm "$AFLPP_IPC/afl-fuzz" | grep " T LLVMFuzzerTestOneInput$" >/dev/null; then
 fi
 
 # ------------------------------------------------------------------ #
-# (2) Persistent fork server: redirected target + persistent harness  #
+# (7) Persistent fork server: redirected target + persistent harness  #
 # + closure runtime (track.o resets heap, files, mappings, globals    #
 # between the inputs a child runs). No --wrap: the redirect pass      #
 # already sent the target's calls, exit() included, to the runtime.   #
@@ -391,16 +421,18 @@ echo "Building ipc_persisent"
     -o "$OUT/ipc_persisent.elf"
 
 # ------------------------------------------------------------------ #
-# (1) Fork server: rename-only target + fork-server harness. A fresh  #
-# process per input, so no closure runtime: the target calls the     #
-# real malloc/fopen/exit.                                             #
+# (1-6) Fork server, one per coverage level: rename-only target +     #
+# fork-server harness. A fresh process per input, so no closure       #
+# runtime: the target calls the real malloc/fopen/exit.               #
 # ------------------------------------------------------------------ #
-echo "Building ipc_forkserver"
-# shellcheck disable=SC2086
-"$BIN_PATH/clang++" $PERF_FLAGS -Xclang -disable-llvm-passes \
-    "$OUT/ipc_forkserver.ll" "$OUT/shared.bc" "$OUT/forkserver.bc" \
-    "${LINK_FLAGS[@]}" $TARGET_LIBS \
-    -o "$OUT/ipc_forkserver.elf"
+for lvl in $FSRV_COVS; do
+    echo "Building ipc_forkserver_$lvl"
+    # shellcheck disable=SC2086
+    "$BIN_PATH/clang++" $PERF_FLAGS -Xclang -disable-llvm-passes \
+        "$OUT/ipc_forkserver_$lvl.ll" "$OUT/shared.bc" "$OUT/forkserver.bc" \
+        "${LINK_FLAGS[@]}" $TARGET_LIBS \
+        -o "$OUT/ipc_forkserver_$lvl.elf"
+done
 
 # ------------------------------------------------------------------ #
 # De-instrumentation settings for (1) and (2). afl-fuzz (fuzzer       #
@@ -430,8 +462,28 @@ write_deinstr_env() { # name harness-files...
     } > "$OUT/$name.deinstr.env"
 }
 BUILD_MODE="${1:-local}"
-write_deinstr_env ipc_forkserver shared.bc forkserver.bc
-write_deinstr_env ipc_persisent  shared.bc persistent.bc track.o
+# 2, 4, 6: one settings file per fork-server level. 7 runs without
+# de-instrumentation, so it gets none.
+for lvl in $FSRV_COVS; do
+    write_deinstr_env "ipc_forkserver_$lvl" shared.bc forkserver.bc
+done
+
+# (3) Fuzzbiosis (fuzzbiosis branch): a rebuild compiles the IR, re-runs
+# the archive tool on it + DE_LINK_EXTRA (same inputs as libtarget.a
+# above), then runs afl-fuzz-relink.sh, which carries the link flags and
+# TARGET_LIBS, and re-executes afl-fuzz. The archive tool is copied into
+# output/ so each campaign copy has it.
+cp "$wrap/fuzzbiosis-archive.sh" "$OUT/fuzzbiosis-archive.sh"
+{
+    echo "# Generated by build.slurm: de-instrumentation for the Fuzzbiosis afl-fuzz"
+    echo "# Usage: export OUTPUT_HOME=<campaign copy of output>; source this"
+    echo "export DE_IR_FILE='fuzzbiosis.ll'"
+    echo "export DE_CLANGXX='$BIN_PATH/clang++'"
+    echo "export DE_LINK_EXTRA=\"\$OUTPUT_HOME/fuzzbiosis.o \$OUTPUT_HOME/track.o\""
+    echo "export FUZZBIOSIS_ARCHIVE=\"\$OUTPUT_HOME/fuzzbiosis-archive.sh\""
+    echo "export FUZZBIOSIS_RELINK='$AFLPP/afl-fuzz-relink.sh'"
+    echo "export FUZZBIOSIS_CC='$BIN_PATH/clang'"
+} > "$OUT/fuzzbiosis.deinstr.env"
 
 # ------------------------------------------------------------------ #
 # Sanity checks: fail the build now rather than at fuzzing time       #
@@ -441,18 +493,31 @@ for bin in "$OUT/ipc_persisent.elf" "$AFLPP/afl-fuzz"; do
     objdump -h "$bin" | grep "__cls_glob" >/dev/null \
         || { echo "ERROR: no __cls_glob section in $bin (globals pass did not run)" >&2; exit 1; }
 done
-if objdump -h "$OUT/ipc_forkserver.elf" | grep "__cls_glob" >/dev/null; then
-    echo "ERROR: ipc_forkserver.elf has __cls_glob: it was built from redirected IR" >&2
-    exit 1
-fi
 grep -a "##SIG_AFL_PERSISTENT##" "$OUT/ipc_persisent.elf" >/dev/null \
     || { echo "ERROR: persistent-mode marker missing in ipc_persisent.elf" >&2; exit 1; }
-if grep -a "##SIG_AFL_PERSISTENT##" "$OUT/ipc_forkserver.elf" >/dev/null; then
-    echo "ERROR: ipc_forkserver.elf carries the persistent-mode marker" >&2
-    exit 1
-fi
+for lvl in $FSRV_COVS; do
+    elf="$OUT/ipc_forkserver_$lvl.elf"
+    if objdump -h "$elf" | grep "__cls_glob" >/dev/null; then
+        echo "ERROR: $elf has __cls_glob: it was built from redirected IR" >&2
+        exit 1
+    fi
+    if grep -a "##SIG_AFL_PERSISTENT##" "$elf" >/dev/null; then
+        echo "ERROR: $elf carries the persistent-mode marker" >&2
+        exit 1
+    fi
+    # The trap table must not be empty: a level that instruments nothing
+    # would fuzz blind (afl-fuzz reports "No instrumentation detected").
+    objdump -h "$elf" | grep " __traps " >/dev/null \
+        || { echo "ERROR: $elf has no __traps section (no probes inserted?)" >&2; exit 1; }
+done
 
-echo "Done:"
-echo "  (1) fork server:        $AFLPP_IPC/afl-fuzz ... -- $OUT/ipc_forkserver.elf @@"
-echo "  (2) persistent server:  $AFLPP_IPC/afl-fuzz ... -- $OUT/ipc_persisent.elf @@"
-echo "  (3) in-process:         $AFLPP/afl-fuzz (target linked in; libtarget.a in $OUT)"
+echo "Done (fork-server afl-fuzz: $AFLPP_IPC/afl-fuzz; Fuzzbiosis afl-fuzz: $AFLPP/afl-fuzz):"
+n=1
+for lvl in $FSRV_COVS; do
+    echo "  ($n) $lvl, fork server:            $OUT/ipc_forkserver_$lvl.elf @@"
+    echo "  ($((n + 1))) $lvl, fork server + de-instr: same, + source $OUT/ipc_forkserver_$lvl.deinstr.env"
+    n=$((n + 2))
+done
+echo "  (7) re-entrant, IPC ($REENTRANT_COV):           $OUT/ipc_persisent.elf @@"
+echo "  (8) re-entrant, single process:  $AFLPP/afl-fuzz, no de-instrumentation settings"
+echo "  (9) Fuzzbiosis:                  $AFLPP/afl-fuzz + source $OUT/fuzzbiosis.deinstr.env"
