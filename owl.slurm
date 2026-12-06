@@ -11,11 +11,12 @@
 #SBATCH --mem=0
 #SBATCH --output=./logs/fuzz_owl-%j.log
 #SBATCH --error=./logs/fuzz_owl-%j.log
-# Owl cluster. One node, RUNS runs (default 4) of each of 10 fuzzers.
+# Owl cluster. One node, RUNS runs (default 1) of each of 10 fuzzers.
 # Usage: mkdir -p logs && sbatch fuzz_owl.slurm
 #   short test:      FUZZ_SECONDS=900 sbatch --time=00:30:00 fuzz_owl.slurm
-#   split over jobs: RUNS=2 sbatch fuzz_owl.slurm
-#                    RUNS=2 RUN_OFFSET=2 sbatch fuzz_owl.slurm   (runs 3-4)
+#   more runs:       RUNS=4 sbatch fuzz_owl.slurm
+#   split over jobs: RUN_OFFSET=1 sbatch fuzz_owl.slurm          (run 2)
+#   shared L3 layout: EXCLUSIVE_L3=0 RUNS=4 sbatch fuzz_owl.slurm (see below)
 #
 # Fuzzers (build.slurm builds the targets; see its header):
 #   aflpp             stock AFL++ on pdftotext.stable (fork per input, trimming on)
@@ -39,8 +40,18 @@
 #
 # Core layout: each socket has 8 chiplets of 6 cores sharing one 32 MB L3
 # cache (L3 groups 0-7 = cores 0-47 on socket 0, 8-15 = cores 48-95 on
-# socket 1). Group 0 is left to the OS and this script. Every run gets its
-# own core; with 40 runs and 15 groups, up to 3 runs share an L3 group:
+# socket 1). Group 0 is left to the OS and this script, which leaves 15
+# usable groups (1-7 on socket 0, 8-15 on socket 1). Every run gets its own
+# core.
+#
+# EXCLUSIVE_L3=1 (default): every run also gets an L3 group of its own, so
+# no two runs share a cache. Groups are taken alternately from the two
+# sockets (1, 8, 2, 9, ..., 7, 14, 15), one core each (core 1 of the group).
+# This holds at most 15 runs: the default 10 (RUNS=1) fit; for more runs,
+# split them over jobs (RUN_OFFSET) or use EXCLUSIVE_L3=0.
+#
+# EXCLUSIVE_L3=0: the shared layout for many runs (RUNS=4: 40 runs, up to 3
+# per L3 group):
 #   - odd runs (1, 3) go to socket 0, even runs (2, 4) to socket 1, so each
 #     fuzzer has the same number of runs on both sockets;
 #   - within a socket, runs are dealt round-robin over its groups, using
@@ -54,8 +65,9 @@
 # fuzzer and inherits its taskset pinning: it runs on the run's own core,
 # so its cost counts against that run only.
 set -uo pipefail
-RUNS="${RUNS:-4}"                                  # runs of each fuzzer in this job
+RUNS="${RUNS:-1}"                                  # runs of each fuzzer in this job
 RUN_OFFSET="${RUN_OFFSET:-0}"                      # numbering when split over jobs
+EXCLUSIVE_L3="${EXCLUSIVE_L3:-1}"                  # 1: one L3 group per run (max 15 runs)
 FUZZERS=(aflpp
          cgt_block cgt_block_de cgt_edge cgt_edge_de cgt_all cgt_all_de
          reentrant_ipc reentrant_inproc fuzzbiosis)
@@ -104,11 +116,26 @@ echo "node=$(hostname -s) cores=$CORES RealMemory=${REALMEM}MB job=${JOB} l3_cpu
 NCLUSTERS=$(( CORES / CLUSTER ))
 GPS=$(( NCLUSTERS / 2 ))                           # L3 groups per socket
 NF=${#FUZZERS[@]}
-RUNS_S0=$(( (RUNS + 1) / 2 )); RUNS_S1=$(( RUNS / 2 ))
-CAP_S0=$(( (GPS - 1) * ${#CORE_OFFSETS[@]} )); CAP_S1=$(( GPS * ${#CORE_OFFSETS[@]} ))
-if [ $(( RUNS_S0 * NF )) -gt "$CAP_S0" ] || [ $(( RUNS_S1 * NF )) -gt "$CAP_S1" ]; then
-    echo "$RUNS runs x $NF fuzzers do not fit (socket 0: $CAP_S0 cores, socket 1: $CAP_S1)" >&2
-    exit 1
+TOTAL_RUNS=$(( RUNS * NF ))
+if [ "$EXCLUSIVE_L3" = 1 ]; then
+    # Usable groups, alternating sockets: 1, GPS, 2, GPS+1, ..., GPS-1, 2*GPS-2, 2*GPS-1
+    GROUP_ORDER=()
+    for (( i = 0; i < GPS; i++ )); do
+        [ $(( 1 + i )) -lt "$GPS" ] && GROUP_ORDER+=( $(( 1 + i )) )
+        GROUP_ORDER+=( $(( GPS + i )) )
+    done
+    if [ "$TOTAL_RUNS" -gt "${#GROUP_ORDER[@]}" ]; then
+        echo "$RUNS runs x $NF fuzzers = $TOTAL_RUNS runs, but only ${#GROUP_ORDER[@]} L3 groups:" \
+             "split over jobs (RUN_OFFSET) or set EXCLUSIVE_L3=0 to share L3 caches" >&2
+        exit 1
+    fi
+else
+    RUNS_S0=$(( (RUNS + 1) / 2 )); RUNS_S1=$(( RUNS / 2 ))
+    CAP_S0=$(( (GPS - 1) * ${#CORE_OFFSETS[@]} )); CAP_S1=$(( GPS * ${#CORE_OFFSETS[@]} ))
+    if [ $(( RUNS_S0 * NF )) -gt "$CAP_S0" ] || [ $(( RUNS_S1 * NF )) -gt "$CAP_S1" ]; then
+        echo "$RUNS runs x $NF fuzzers do not fit (socket 0: $CAP_S0 cores, socket 1: $CAP_S1)" >&2
+        exit 1
+    fi
 fi
 
 # Copy files from the build output into a run's private directory $1.
@@ -316,23 +343,31 @@ run_one() {
     tar -C "$(dirname "$OUTROOT")" -czf "$RESULTS_DIR/$FULL_ID.out.tar.gz" "$FULL_ID" || true
 }
 
-# Launch (layout: see the header). j0 / j1 count the runs placed on each
-# socket so far; socket 0 uses groups 1..GPS-1, socket 1 groups GPS..2*GPS-1.
+# Launch (layout: see the header). Exclusive: run k takes GROUP_ORDER[k].
+# Shared: j0 / j1 count the runs placed on each socket so far; socket 0 uses
+# groups 1..GPS-1, socket 1 groups GPS..2*GPS-1.
 LAYOUT="$HOME/afl_build/results/layout_${JOB}.txt"
 : > "$LAYOUT"
+echo "layout: $([ "$EXCLUSIVE_L3" = 1 ] && echo 'one L3 group per run' || echo 'shared L3 groups')" | tee -a "$LAYOUT"
 PIDS=()
-j0=0; j1=0
+j0=0; j1=0; k=0
 for r in $(seq 1 "$RUNS"); do
     n=$(( RUN_OFFSET + r ))
     sock=$(( (r - 1) % 2 ))
     for f in "${FUZZERS[@]}"; do
-        if [ "$sock" = 0 ]; then
-            j=$j0; j0=$(( j0 + 1 )); first=1;    ng=$(( GPS - 1 ))
+        if [ "$EXCLUSIVE_L3" = 1 ]; then
+            group=${GROUP_ORDER[k]}; k=$(( k + 1 ))
+            sock=$(( group / GPS ))
+            core=$(( CLUSTER * group + CORE_OFFSETS[0] ))
         else
-            j=$j1; j1=$(( j1 + 1 )); first=$GPS; ng=$GPS
+            if [ "$sock" = 0 ]; then
+                j=$j0; j0=$(( j0 + 1 )); first=1;    ng=$(( GPS - 1 ))
+            else
+                j=$j1; j1=$(( j1 + 1 )); first=$GPS; ng=$GPS
+            fi
+            group=$(( first + j % ng ))
+            core=$(( CLUSTER * group + CORE_OFFSETS[j / ng] ))
         fi
-        group=$(( first + j % ng ))
-        core=$(( CLUSTER * group + CORE_OFFSETS[j / ng] ))
         echo "run $n $f: socket $sock, L3 group $group, core $core" | tee -a "$LAYOUT"
         run_one "$f" "$n" "$core" > "./logs/${f}_${JOB}_run${n}.log" 2>&1 &
         PIDS+=($!)
