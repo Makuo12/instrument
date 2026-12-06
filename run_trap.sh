@@ -259,6 +259,7 @@ run_one() {
 
         # De-instrumentation: the trap handler writes retired ids here
         # (shared.c, FOR_DE_INSTRUMENT=1) and the rebuild reads them.
+        export AFL_NO_FASTRESUME=1
         export FUZZBIOSIS_RESET_LOG="$FASTROOT/fuzzer_reset_log.txt"
         export AFL_MAP_SIZE=65536
         export FOR_DE_INSTRUMENT=1
