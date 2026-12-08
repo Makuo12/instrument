@@ -48,11 +48,29 @@
  * trackers need no per-tracker setup. One switch, turned on once with
  * __fuzzbiosis_tracking_start() after the global snapshot, keeps out what
  * the target allocated before (static constructors): that is baseline.
- * The only per-input step is the fd snapshot.
+ *
+ * fd snapshot: taken once, at the first input (see fd_snapshot_due), not
+ * for every input. The reset closes every fd that is not in it, so this
+ * relies on two things about afl-fuzz after the first input:
+ *   - it opens no fd that it keeps across inputs: what it opens later
+ *     (queue, crash and hang files, stats, .state markers, auto extras) it
+ *     closes again before the next input;
+ *   - it has no fd of its own open while the target runs. Syncing breaks
+ *     this: sync_fuzzers() and read_foreign_testcases() (-F) run the target
+ *     with the sync directories and the imported file still open, and the
+ *     reset would close them. Both return at once with AFL_NO_SYNC, so the
+ *     one-time snapshot is only the default when AFL_NO_SYNC is set.
+ * It is taken at the first input rather than in fuzzbiosis_runtime_init(),
+ * because afl-fuzz still opens long-lived files between the two (e.g. the
+ * INTROSPECTION log).
  *
  * Environment:
  *   FUZZBIOSIS_TARGET_ARGS   arguments for target_main, "@@" = input path
  *                            (default "@@ /dev/null")
+ *   FUZZBIOSIS_FD_SNAPSHOT   "input": fd snapshot before every input;
+ *                            "once": only at the first input. Default:
+ *                            "once" if AFL_NO_SYNC is set, else "input"
+ *                            (see above)
  *   plus the trap runtime's own (LOG_FILE, FOR_DE_INSTRUMENT, META_DATA_FILE,
  *   LOOP_THRESHOLD_FILE, ...), read by shared.c as before.
  *
@@ -70,7 +88,9 @@ static KEEP int input_fd = -1;   /* memfd holding the current input  */
 static KEEP char input_path[64];
 static KEEP char **target_argv;
 static KEEP int target_argc;
-static KEEP int data_reset; /* 1 = the last input's state was reset */
+static KEEP int data_reset;              /* 1 = the last input's state was reset */
+static KEEP int fd_snapshot_every_input; /* FUZZBIOSIS_FD_SNAPSHOT=input  */
+static KEEP int fd_snapshot_due = 1;     /* take it before the next input */
 
 /* ------------------------------------------------------------------ */
 /* exit() interception (the redirect pass sends the target's calls here) */
@@ -163,6 +183,19 @@ FB_EXPORT void fuzzbiosis_runtime_init(void)
     snprintf(input_path, sizeof(input_path), "/proc/self/fd/%d", input_fd);
     build_target_args();
 
+    const char *fs = getenv("FUZZBIOSIS_FD_SNAPSHOT");
+    const char *ns = getenv("AFL_NO_SYNC");
+    if (fs && !strcmp(fs, "input"))
+        fd_snapshot_every_input = 1;
+    else if (fs && !strcmp(fs, "once"))
+        fd_snapshot_every_input = 0;
+    else /* syncing runs the target with afl-fuzz's own fds open */
+        fd_snapshot_every_input = !(ns && *ns && strcmp(ns, "0"));
+    log_line("fuzzbiosis: fd snapshot %s\n",
+             fd_snapshot_every_input
+                 ? "before every input"
+                 : "once, at the first input");
+
     collect_traps();
     make_pages_shared();
 
@@ -216,8 +249,15 @@ FB_EXPORT int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size)
     }
 
     optind = 0; /* glibc: also reinitializes getopt's internal state */
-    __fuzzbiosis_log_begin_input();
-    __fuzzbiosis_snapshot_fds();
+    // __fuzzbiosis_log_begin_input();
+
+    /* After the reset above, so the snapshot holds only afl-fuzz's and the
+       runtime's fds, never one the target left open. */
+    if (fd_snapshot_due)
+    {
+        __fuzzbiosis_snapshot_fds();
+        fd_snapshot_due = fd_snapshot_every_input;
+    }
     /* savemask = 1 as before: if the target changed its signal mask and then
        called exit(), the jump restores it. */
     if (sigsetjmp(exit_env, 1) == 0)

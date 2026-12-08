@@ -175,8 +175,8 @@ static void run_persistent(char *argv0, char *input)
             if (child == 0)
             {
                 /* If the fork server dies (afl-fuzz stops it to rebuild the
-                   target after de-instrumentation), take this child down too,
-                   even while it is stopped between inputs. If the parent died
+                    target after de-instrumentation), take this child down too,
+                    even while it is stopped between inputs. If the parent died
                    before this line, exit now. */
                 pid_t fsrv_pid = getppid();
                 prctl(PR_SET_PDEATHSIG, SIGKILL);
@@ -184,8 +184,8 @@ static void run_persistent(char *argv0, char *input)
                     _exit(0);
 
                 /* The child does not need afl's pipes. Snapshot the fds only
-                   after closing them, so the per-input reset never closes
-                   fds the target opened that happen to reuse those numbers,
+                    after closing them, so the per-input reset never closes
+                    fds the target opened that happen to reuse those numbers,
                    while the meta/threshold fds from setup_fd() stay open. */
                 close(FORKSRV_FD);
                 close(FORKSRV_FD + 1);

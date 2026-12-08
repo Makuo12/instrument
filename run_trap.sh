@@ -25,9 +25,6 @@
 #   -c CORE     pin runs to cores CORE, CORE+STEP, ... (default: no pinning)
 #   -s STEP     core step between runs                (default 1; use 4 for one run per L3 on EPYC)
 #   -j ID       job id used in directory names        (default: date+time)
-#   -H          hard hang (reentrant_inproc, fuzzbiosis): de-instrument and
-#               restart afl-fuzz (AFL_HANG_DEINT=1). Default: resume in the
-#               same process, as after a crash.
 #   -n          dry run: print what would run, start nothing
 #   -l          list the fuzzers and exit
 #   -h          help
@@ -65,21 +62,19 @@ PROGRAM="pdftotext"
 usage() { sed -n '2,/^$/{s/^# \{0,1\}//;p}' "$0"; }
 
 RUNS=1
-FUZZ_SECONDS="${FUZZ_SECONDS:-$((3*60*60))}"   # default 3 hours
+FUZZ_SECONDS=3600
 FIRST_CORE=""
 STEP=1
 JOB="$(date +%Y%m%d_%H%M%S)"
 DRY=0
-HANG_DEINT=0
 
-while getopts "r:t:c:s:j:Hnlh" opt; do
+while getopts "r:t:c:s:j:nlh" opt; do
     case "$opt" in
     r) RUNS="$OPTARG" ;;
     t) FUZZ_SECONDS="$OPTARG" ;;
     c) FIRST_CORE="$OPTARG" ;;
     s) STEP="$OPTARG" ;;
     j) JOB="$OPTARG" ;;
-    H) HANG_DEINT=1 ;;
     n) DRY=1 ;;
     l) printf '%s\n' "${ALL_FUZZERS[@]}"; exit 0 ;;
     h) usage; exit 0 ;;
@@ -285,7 +280,7 @@ run_one() {
           LOG_FILE TRAP_PERSIST_CNT FUZZBIOSIS_RESET_LOG \
           FUZZBIOSIS_TARGET_ARGS FUZZBIOSIS_ARCHIVE FUZZBIOSIS_RELINK FUZZBIOSIS_CC \
           FUZZBIOSIS_TRAP_STATE FUZZBIOSIS_DE_ON FUZZBIOSIS_DE_EDGE_MAX \
-          FUZZBIOSIS_DE_START FUZZBIOSIS_HANG_CHAIN AFL_HANG_DEINT
+          FUZZBIOSIS_DE_START FUZZBIOSIS_HANG_CHAIN FUZZBIOSIS_STUCK_TMOUTS
 
     # Results live outside any per-run copy, so cleaning never touches them.
     local RESULTS_DIR="$RESULTS/$FUZZER"
@@ -405,9 +400,6 @@ run_one() {
         export FUZZBIOSIS_TARGET_ARGS="@@ /dev/null"   # @@ = the in-memory input
         trap_records fuzzbiosis
         export FUZZBIOSIS_RESET_LOG="$FASTROOT/fuzzer_reset_log.txt"
-        export FUZZBIOSIS_HANG_TIMEOUT=300000          # hard hang limit: 5 minutes
-        # Hard hang: restart (+ de-instrument) or resume in this process.
-        [ "$HANG_DEINT" = 1 ] && export AFL_HANG_DEINT=1
 
         TARGET=(/proc/self/exe)                    # the target lives inside afl-fuzz
         RUN_DIR="$RUNDIR"
@@ -455,7 +447,6 @@ run_one() {
 # Launch                                                             #
 # ------------------------------------------------------------------ #
 echo "fuzzers=${SELECTED[*]} runs=$RUNS seconds=$FUZZ_SECONDS job=$JOB"
-[ "$NEEDS_INPROC" = 1 ] && echo "inproc hard hangs: $([ "$HANG_DEINT" = 1 ] && echo 'de-instrument + restart (AFL_HANG_DEINT=1)' || echo 'resume in process')"
 [ "$NEEDS_STOCK" = 1 ]  && echo "stock:  binaries=$STOCK afl-fuzz=$STOCK_FUZZ_BIN"
 [ "$NEEDS_IPC" = 1 ]    && echo "ipc:    afl-fuzz=$AFLPP_IPC/afl-fuzz (copied per run)"
 [ "$NEEDS_INPROC" = 1 ] && echo "inproc: afl-fuzz=$AFLPP/afl-fuzz (copied per run)"
