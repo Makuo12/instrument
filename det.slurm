@@ -12,10 +12,11 @@
 #SBATCH --output=./logs/fuzz_det-%j.log
 #SBATCH --error=./logs/fuzz_det-%j.log
 # Owl cluster. Deterministic-stage comparison: one node, RUNS runs
-# (default 1) of each of 9 fuzzers. Copy of owl.slurm with other fuzzers.
+# (default 1) of each of 7 fuzzers. Copy of owl.slurm with other fuzzers.
 # Usage: mkdir -p logs && sbatch det.slurm
 #   short test:      FUZZ_SECONDS=900 sbatch --time=00:30:00 det.slurm
-#   more runs:       RUN_OFFSET=1 sbatch det.slurm              (run 2, own job)
+#   more runs:       RUNS=2 sbatch det.slurm                    (14 runs, fits)
+#   split over jobs: RUN_OFFSET=2 RUNS=2 sbatch det.slurm       (runs 3-4)
 #   shared L3 layout: EXCLUSIVE_L3=0 RUNS=4 sbatch det.slurm   (see below)
 #
 # Fuzzers (build.slurm builds the targets; see its header):
@@ -35,9 +36,6 @@
 #                     bytes whose flip found new coverage get the remaining
 #                     deterministic stages (AFL_TRAP_DET=critical)
 #   cgt_all_crit_de   ... with de-instrumentation
-#   cgt_all_critchunk critical bytes + the 8 bytes after each critical byte
-#                     are critical too (AFL_TRAP_DET=critical_chunk)
-#   cgt_all_critchunk_de ... with de-instrumentation
 # De-instrumentation runs only when a queue cycle finishes.
 #
 # Nodes: the 160 standard Owl compute nodes owl[001-160], 2x AMD EPYC 9454
@@ -54,10 +52,10 @@
 # EXCLUSIVE_L3=1 (default): every run also gets an L3 group of its own, so
 # no two runs share a cache. Groups are taken alternately from the two
 # sockets (1, 8, 2, 9, ..., 7, 14, 15), one core each (core 1 of the group).
-# This holds at most 15 runs: RUNS=1 (9 runs) fits; for more runs, split
-# them over jobs (RUN_OFFSET) or use EXCLUSIVE_L3=0.
+# This holds at most 15 runs: RUNS=1 (7 runs) and RUNS=2 (14) fit; for more
+# runs, split them over jobs (RUN_OFFSET) or use EXCLUSIVE_L3=0.
 #
-# EXCLUSIVE_L3=0: the shared layout for many runs (RUNS=4: 36 runs, up to 3
+# EXCLUSIVE_L3=0: the shared layout for many runs (RUNS=4: 28 runs, up to 2
 # per L3 group):
 #   - odd runs (1, 3) go to socket 0, even runs (2, 4) to socket 1, so each
 #     fuzzer has the same number of runs on both sockets;
@@ -78,8 +76,7 @@ EXCLUSIVE_L3="${EXCLUSIVE_L3:-1}"                  # 1: one L3 group per run (ma
 FUZZERS=(aflpp
          cgt_all_nodet cgt_all_nodet_de
          cgt_all_det   cgt_all_det_de
-         cgt_all_crit  cgt_all_crit_de
-         cgt_all_critchunk cgt_all_critchunk_de)
+         cgt_all_crit  cgt_all_crit_de)
 CLUSTER=6                                          # cores per L3 group (EPYC 9454: 6 per chiplet)
 CORE_OFFSETS=(1 3 5 2 4)                           # cores used within a group, in this order
 EXPECT_CORES=96
@@ -179,7 +176,8 @@ run_one() {
           LOG_FILE TRAP_PERSIST_CNT \
           FUZZBIOSIS_TARGET_ARGS FUZZBIOSIS_ARCHIVE FUZZBIOSIS_RELINK FUZZBIOSIS_CC \
           FUZZBIOSIS_TRAP_STATE FUZZBIOSIS_DE_ON FUZZBIOSIS_DE_EDGE_MAX \
-          FUZZBIOSIS_DE_START FUZZBIOSIS_HANG_CHAIN AFL_TRAP_CRIT_NEXT
+          FUZZBIOSIS_DE_START FUZZBIOSIS_HANG_CHAIN AFL_TRAP_CRIT_NEXT \
+          AFL_TRAP_DET_DIV AFL_TRAP_DET_DECAY_MIN
     FASTROOT=""
     TARGET=()                                      # what follows "--" on the command line
     DET_ARGS=()                                    # -z for no deterministic stages
@@ -244,11 +242,10 @@ run_one() {
         cd "$WORK_DIR"
         ;;
 
-    cgt_all_nodet|cgt_all_nodet_de|cgt_all_det|cgt_all_det_de|cgt_all_crit|cgt_all_crit_de|\
-    cgt_all_critchunk|cgt_all_critchunk_de)
+    cgt_all_nodet|cgt_all_nodet_de|cgt_all_det|cgt_all_det_de|cgt_all_crit|cgt_all_crit_de)
         # Full coverage, fork server, afl-fuzz of the "fuzzer" branch. The
         # name gives the deterministic style and whether de-instrumentation
-        # is on (_de). The same target and afl-fuzz for all eight.
+        # is on (_de). The same target and afl-fuzz for all six.
         ELF="ipc_forkserver_all"
         style="${FUZZER#cgt_all_}"
         case "$style" in
@@ -258,16 +255,21 @@ run_one() {
         case "$style" in
         nodet) DET_ARGS=(-z) ;;
         det)   export AFL_TRAP_DET=plain ;;
-        crit)  export AFL_TRAP_DET=critical ;;
-        critchunk) export AFL_TRAP_DET=critical_chunk AFL_TRAP_CRIT_NEXT=8 ;;
+        crit)  export AFL_TRAP_DET=critical
+               # Seed selection: threshold = 1/DIV of the first seed's new
+               # traps, x0.75 every DECAY_MIN minutes without a selection.
+               # Override at submit time: TRAP_DET_DIV=50 sbatch det.slurm
+               export AFL_TRAP_DET_DIV="${TRAP_DET_DIV:-100}"
+               export AFL_TRAP_DET_DECAY_MIN="${TRAP_DET_DECAY_MIN:-30}" ;;
         esac
         AFLPP_IPC_DIR="$(cd "$INSTR/../AFLplusplus-fuzzer" && pwd)" \
             || { echo "Missing AFL++ worktree: $INSTR/../AFLplusplus-fuzzer (run build.slurm)" >&2; return 1; }
         [ -x "$AFLPP_IPC_DIR/afl-fuzz" ] \
             || { echo "Missing $AFLPP_IPC_DIR/afl-fuzz (run build.slurm)" >&2; return 1; }
-        # An older afl-fuzz would ignore AFL_TRAP_DET and run no
-        # deterministic stages at all: make sure it has the critical pass.
-        grep -a "critical_chunk" "$AFLPP_IPC_DIR/afl-fuzz" >/dev/null \
+        # An older afl-fuzz would ignore AFL_TRAP_DET (no deterministic
+        # stages at all) or lack the critical seed selection: make sure it
+        # is the build with both (it writes trap_det_log).
+        grep -a "trap_det_log" "$AFLPP_IPC_DIR/afl-fuzz" >/dev/null \
             || { echo "$AFLPP_IPC_DIR/afl-fuzz has no AFL_TRAP_DET support: pull the fuzzer branch and run build.slurm" >&2; return 1; }
 
         RUNDIR="$tmp_base/run_${FULL_ID}"; rm -rf "$RUNDIR"
@@ -303,7 +305,7 @@ run_one() {
     [ -x "$FUZZ_BIN" ] || { echo "Missing afl-fuzz: $FUZZ_BIN" >&2; return 1; }
 
     echo "run=$FULL_ID core=$CORE node=$(hostname -s) afl-fuzz=$FUZZ_BIN target=${TARGET[*]}"
-    echo "deterministic: ${DET_ARGS[*]:-on} AFL_TRAP_DET=${AFL_TRAP_DET:-unset} de-instrumentation=${DEINSTR:-n/a}"
+    echo "deterministic: ${DET_ARGS[*]:-on} AFL_TRAP_DET=${AFL_TRAP_DET:-unset} div=${AFL_TRAP_DET_DIV:-n/a} decay_min=${AFL_TRAP_DET_DECAY_MIN:-n/a} de-instrumentation=${DEINSTR:-n/a}"
 
     FUZZ_PID=""
     trap '[ -n "$FUZZ_PID" ] && kill -INT "$FUZZ_PID" 2>/dev/null || true' TERM INT
@@ -325,6 +327,10 @@ run_one() {
     [ -f "$stats" ] && cp "$stats" "$RESULTS_DIR/fuzzer_stats_$FULL_ID" || true
     plot="$OUTROOT/default/plot_data"
     [ -f "$plot" ] && cp "$plot" "$RESULTS_DIR/plot_data_$FULL_ID" || true
+    # Critical style: every seed-selection decision, critical pass and
+    # finished deterministic run (one line each).
+    detlog="$OUTROOT/default/trap_det_log"
+    [ -f "$detlog" ] && cp "$detlog" "$RESULTS_DIR/trap_det_log_$FULL_ID" || true
 
     # The trap-handler record files live in tmpfs, outside OUTROOT: copy them
     # in before archiving, or they are lost when the node's /tmp is cleaned.
