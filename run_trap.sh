@@ -41,6 +41,7 @@
 #   AFLPP_IPC AFL++ worktree, "fuzzer" branch            (default $WRAP/../AFLplusplus-fuzzer)
 #   AFL_ROOT  stock AFL++ install (bin/, lib/afl)        (default $HOME/afl++)
 #   STOCK     dir with pdftotext.stable/.persist         (default $WRAP/../afl_build)
+#   FUZZBIOSIS_TARGET_ARGS  the target's arguments, @@ = input (default "@@ /dev/null")
 #   SEEDS     seed directory                             (default $WRAP/testcases/pdf)
 #   RESULTS   results root                               (default $WRAP/results)
 #   TMPDIR    fuzzer output and per-run dirs             (default /tmp)
@@ -51,6 +52,12 @@
 # missing, the settings build.sh used are set here instead.
 
 set -uo pipefail
+
+# The target's arguments, the same for every fuzzer: @@ = the input file.
+# Default: pdftotext's. Others: FUZZBIOSIS_TARGET_ARGS="@@" (jhead), ". @@" (jq).
+# Read here, because run_one clears the variable along with the other settings.
+TARGET_ARGS="${FUZZBIOSIS_TARGET_ARGS:-@@ /dev/null}"
+read -r -a TARGET_ARGV <<<"$TARGET_ARGS"
 
 STOCK_FUZZERS=(aflpp aflpp_no aflpp_persist)
 CGT_FUZZERS=(cgt_block cgt_block_de cgt_edge cgt_edge_de cgt_all cgt_all_de)
@@ -345,7 +352,7 @@ run_one() {
         cp "$STOCK/$PROGRAM.$VARIANT" "$SUT"; chmod +x "$SUT"
         [ -x "$SUT" ] || { echo "Missing binary: $SUT" >&2; return 1; }
         FUZZ_BIN="$STOCK_FUZZ_BIN"
-        TARGET=("$SUT" @@ /dev/null)
+        TARGET=("$SUT" "${TARGET_ARGV[@]}")
 
     elif is_ipc "$FUZZER"; then
         # -------- 1-7: separate trap target, fork-server afl-fuzz ------ #
@@ -366,8 +373,10 @@ run_one() {
         export AFL_MAP_SIZE=65536
         trap_records "$ELF"
 
-        # The harness takes the input path and adds /dev/null for pdftotext
-        # itself. De-instrumentation replaces this file: the private copy.
+        # The harness takes the input path and builds the target's arguments
+        # from FUZZBIOSIS_TARGET_ARGS. De-instrumentation replaces this file:
+        # the private copy.
+        export FUZZBIOSIS_TARGET_ARGS="$TARGET_ARGS"
         TARGET=("$RUNDIR/$ELF.elf" @@)
         RUN_DIR="$RUNDIR"
 
@@ -397,7 +406,7 @@ run_one() {
         export LOG_FILE="$OUTROOT/fuzzer_log_file" # trap runtime log, ends up in the tarball
         export AFL_TRAP_MODE=1
         export AFL_MAP_SIZE=65536
-        export FUZZBIOSIS_TARGET_ARGS="@@ /dev/null"   # @@ = the in-memory input
+        export FUZZBIOSIS_TARGET_ARGS="$TARGET_ARGS"   # @@ = the in-memory input
         trap_records fuzzbiosis
         export FUZZBIOSIS_RESET_LOG="$FASTROOT/fuzzer_reset_log.txt"
 

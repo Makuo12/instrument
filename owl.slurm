@@ -65,6 +65,12 @@
 # fuzzer and inherits its taskset pinning: it runs on the run's own core,
 # so its cost counts against that run only.
 set -uo pipefail
+
+# The target's arguments, the same for every fuzzer: @@ = the input file.
+# Default: pdftotext's. Others: FUZZBIOSIS_TARGET_ARGS="@@" (jhead), ". @@" (jq).
+# Read here, because run_one clears the variable along with the other settings.
+TARGET_ARGS="${FUZZBIOSIS_TARGET_ARGS:-@@ /dev/null}"
+read -r -a TARGET_ARGV <<<"$TARGET_ARGS"
 RUNS="${RUNS:-1}"                                  # runs of each fuzzer in this job
 RUN_OFFSET="${RUN_OFFSET:-0}"                      # numbering when split over jobs
 EXCLUSIVE_L3="${EXCLUSIVE_L3:-1}"                  # 1: one L3 group per run (max 15 runs)
@@ -225,7 +231,7 @@ run_one() {
         cp "$wrap/$PROGRAM.$VARIANT" "$SUT"; chmod +x "$SUT"
         [ -x "$SUT" ] || { echo "Missing binary: $SUT" >&2; return 1; }
         FUZZ_BIN="$AFL_ROOT/bin/afl-fuzz"
-        TARGET=("$SUT" @@ /dev/null)
+        TARGET=("$SUT" "${TARGET_ARGV[@]}")
         cd "$WORK_DIR"
         ;;
 
@@ -258,9 +264,10 @@ run_one() {
         export AFL_MAP_SIZE=65536
         trap_records "$DEINSTR" "$ELF"
 
-        # The harness takes the input path; it adds /dev/null for pdftotext
-        # itself. De-instrumentation replaces this file: it must be the
-        # private copy.
+        # The harness takes the input path; it builds the target's arguments
+        # from FUZZBIOSIS_TARGET_ARGS. De-instrumentation replaces this file:
+        # it must be the private copy.
+        export FUZZBIOSIS_TARGET_ARGS="$TARGET_ARGS"
         TARGET=("$RUNDIR/$ELF.elf" @@)
         cd "$RUNDIR"
         ;;
@@ -297,7 +304,7 @@ run_one() {
         export AFL_TRAP_MODE=1
         export AFL_MAP_SIZE=65536
         # The target's own arguments: @@ = the in-memory input file.
-        export FUZZBIOSIS_TARGET_ARGS="@@ /dev/null"
+        export FUZZBIOSIS_TARGET_ARGS="$TARGET_ARGS"
         trap_records "$DEINSTR" fuzzbiosis
 
         TARGET=(/proc/self/exe)                    # the target lives inside afl-fuzz

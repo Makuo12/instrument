@@ -77,7 +77,7 @@ mkdir -p "$tmp_input" "$OUTROOT" "$RESULTS_DIR" "$FASTROOT"
 export LOG_FILE="$OUTROOT/fuzzer_log_file"         # trap runtime log
 export FUZZBIOSIS_RESET_LOG="$OUTROOT/reset_log"   # what each reset cleaned up
 export AFL_TRAP_MODE=1
-export FUZZBIOSIS_TARGET_ARGS="@@ /dev/null"
+export FUZZBIOSIS_TARGET_ARGS="${FUZZBIOSIS_TARGET_ARGS:-@@ /dev/null}"
 export FOR_DE_INSTRUMENT=1
 export META_DATA_FILE="$FASTROOT/fuzzer_meta_data.txt"
 export LOOP_THRESHOLD_FILE="$FASTROOT/fuzzer_loop_threshold.txt"

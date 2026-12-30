@@ -9,6 +9,7 @@
 #include <unistd.h>
 
 #include "shared.h"
+#include "target_args.h"
 #include "global.h"
 #include "fuzzbiosis_mem_track.h"
 #include "fuzzbiosis_log.h"
@@ -89,7 +90,7 @@ static void reset_after_input(void)
 }
 
 /* Runs one input. Returns the target's exit status (exit(n) included). */
-static int run_one(char **args)
+static int run_one(int target_argc, char **args)
 {
     /* volatile: modified after sigsetjmp and read after a siglongjmp */
     volatile int rc = 0;
@@ -97,7 +98,7 @@ static int run_one(char **args)
     __fuzzbiosis_log_begin_input();
     int jumped = sigsetjmp(exit_env, 1);
     if (jumped == 0)
-        rc = target_main(3, args);
+        rc = target_main(target_argc, args);
     else
         rc = jumped; /* target called exit(rc) */
     return rc;
@@ -112,8 +113,8 @@ static void run_persistent(char *argv0, char *input)
     uint32_t msg = 1;
     int standalone = !getenv(SHM_ENV_VAR) || write(FORKSRV_FD + 1, &msg, 4) != 4;
 
-    char devnull[] = "/dev/null";
-    char *args[] = {argv0, input, devnull, NULL};
+    int target_argc;
+    char **args = build_target_args(argv0, input, &target_argc);
 
     pid_t child = -1; /* no persistent child yet */
 
@@ -132,7 +133,7 @@ static void run_persistent(char *argv0, char *input)
         if (child == 0)
         {
             __fuzzbiosis_snapshot_fds();
-            int rc = run_one(args);
+            int rc = run_one(target_argc, args);
             fflush(NULL);
             _exit(rc);
         }
@@ -194,7 +195,7 @@ static void run_persistent(char *argv0, char *input)
                 volatile uint32_t iter = 0;
                 for (;;)
                 {
-                    (void)run_one(args);
+                    (void)run_one(target_argc, args);
                     reset_after_input();
                     /* Iteration cap reached: exit normally; the fork server
                        reports the exit as this input's result and forks a

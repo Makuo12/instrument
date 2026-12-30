@@ -4,6 +4,7 @@
 #include <sys/wait.h>
 
 #include "shared.h"
+#include "target_args.h"
 
 extern int target_main(int argc, char **argv);
 // extern void __reset_loop_counters(void);
@@ -23,8 +24,8 @@ static void run_forkserver(char *argv0, char *input)
     uint32_t msg = 1;
     int standalone = !getenv(SHM_ENV_VAR) || write(FORKSRV_FD + 1, &msg, 4) != 4;
 
-    char devnull[] = "/dev/null";
-    char *args[] = {argv0, input, devnull, NULL};
+    int target_argc;
+    char **args = build_target_args(argv0, input, &target_argc);
 
     for (;;)
     {
@@ -41,7 +42,7 @@ static void run_forkserver(char *argv0, char *input)
             close(FORKSRV_FD); /* don't hold afl's pipes open */
             close(FORKSRV_FD + 1);
             // __reset_loop_counters();
-            int rc = target_main(3, args);
+            int rc = target_main(target_argc, args);
             fflush(NULL);
             _exit(rc);
         }
