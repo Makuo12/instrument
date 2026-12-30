@@ -178,38 +178,38 @@ LIB_PATH="$($LLVM_CONFIG --libdir)"
 BIN_PATH="$($LLVM_CONFIG --bindir)"
 export LLVM_COMPILER=clang
 
-OUT="$wrap/output"
-TARGET_BC="$wrap/targets/xpdf-4.06_2/build/xpdf/whole_program.bc"
+# OUT="$wrap/output"
+# ="$wrap/targets/xpdf-4.06_2/build/xpdf/whole_program.bc"
 
-# ------------------------------------------------------------------ #
-# Optional: rebuild the target and extract its whole-program bitcode  #
-# ------------------------------------------------------------------ #
-if [[ "${SUT:-}" = "rerun" ]]; then
-    echo "Building xpdf with custom coverage tracer..."
-    SRC="$wrap/targets/xpdf-4.06_2"
-    BUILD="$SRC/build"
+# # ------------------------------------------------------------------ #
+# # Optional: rebuild the target and extract its whole-program bitcode  #
+# # ------------------------------------------------------------------ #
+# if [[ "${SUT:-}" = "rerun" ]]; then
+#     echo "Building xpdf with custom coverage tracer..."
+#     SRC="$wrap/targets/xpdf-4.06_2"
+#     BUILD="$SRC/build"
 
-    rm -rf "$BUILD"
+#     rm -rf "$BUILD"
 
-    # -fno-common: every global gets a real definition, so the redirect pass
-    # can place it in __cls_glob and the state reset restores it.
-    COVERAGE_FLAGS="-I $wrap/include -fno-pie -fno-common"
+#     # -fno-common: every global gets a real definition, so the redirect pass
+#     # can place it in __cls_glob and the state reset restores it.
+#     COVERAGE_FLAGS="-I $wrap/include -fno-pie -fno-common"
 
-    cmake -S "$SRC" -B "$BUILD" \
-        -DCMAKE_BUILD_TYPE=Release \
-        -DCMAKE_C_COMPILER=wllvm \
-        -DCMAKE_CXX_COMPILER=wllvm++ \
-        -DCMAKE_TRY_COMPILE_TARGET_TYPE=STATIC_LIBRARY \
-        -DCMAKE_C_FLAGS="$COVERAGE_FLAGS" \
-        -DCMAKE_CXX_FLAGS="$COVERAGE_FLAGS" \
-        -DCMAKE_EXE_LINKER_FLAGS="-no-pie" \
-        -DCMAKE_SHARED_LINKER_FLAGS="-no-pie"
+#     cmake -S "$SRC" -B "$BUILD" \
+#         -DCMAKE_BUILD_TYPE=Release \
+#         -DCMAKE_C_COMPILER=wllvm \
+#         -DCMAKE_CXX_COMPILER=wllvm++ \
+#         -DCMAKE_TRY_COMPILE_TARGET_TYPE=STATIC_LIBRARY \
+#         -DCMAKE_C_FLAGS="$COVERAGE_FLAGS" \
+#         -DCMAKE_CXX_FLAGS="$COVERAGE_FLAGS" \
+#         -DCMAKE_EXE_LINKER_FLAGS="-no-pie" \
+#         -DCMAKE_SHARED_LINKER_FLAGS="-no-pie"
 
-    cmake --build "$BUILD" -j"$(nproc)"
+#     cmake --build "$BUILD" -j"$(nproc)"
 
-    echo "Extract whole-program bitcode from the final binary"
-    extract-bc "$BUILD/xpdf/pdftotext" -o "$TARGET_BC"
-fi
+#     echo "Extract whole-program bitcode from the final binary"
+#     extract-bc "$BUILD/xpdf/pdftotext" -o "$TARGET_BC"
+# fi
 
 if [ ! -f "$TARGET_BC" ]; then
     echo "ERROR: $TARGET_BC not found; run with SUT=rerun to build the target" >&2
