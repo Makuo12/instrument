@@ -11,8 +11,8 @@
 #SBATCH --error=./logs/build-%j.log
 
 # Builds the targets for the nine fuzzer variants, all from one
-# whole-program bitcode (pdftotext). Coverage levels of the trap probes
-# (src/Instrumentation.cc, "edge -c <level>"):
+# whole-program bitcode ($TARGET_BC, default pdftotext). Coverage levels of
+# the trap probes (src/Instrumentation.cc, "edge -c <level>"):
 #   block   basic blocks
 #   edge    blocks + edges
 #   all     blocks + edges + hit counts (loop buckets)
@@ -64,8 +64,11 @@
 # The run scripts copy $wrap/output: de-instrumentation rebuilds from it.
 #
 # Usage: sbatch build.slurm arc      (local: ./build.slurm, from $wrap)
+#   TARGET_BC=...    whole-program bitcode of the target, from extract-bc
+#                    (default: pdftotext's, in targets/xpdf-4.06_2)
 #   SUT=rerun        also rebuild xpdf and extract its bitcode first
-#   TARGET_LIBS=...  libraries pdftotext needs (default -lstdc++)
+#                    (pdftotext only: not together with TARGET_BC)
+#   TARGET_LIBS=...  libraries the target needs (default -lstdc++)
 #   AFLPP=, AFLPP_IPC=, FB_BRANCH=, IPC_BRANCH=   see above
 #   FSRV_COVS="block edge all"   coverage levels for the fork-server targets
 #   REENTRANT_COV=all            coverage level for 7, 8 and 9
@@ -178,8 +181,33 @@ LIB_PATH="$($LLVM_CONFIG --libdir)"
 BIN_PATH="$($LLVM_CONFIG --bindir)"
 export LLVM_COMPILER=clang
 
-# OUT="$wrap/output"
-# ="$wrap/targets/xpdf-4.06_2/build/xpdf/whole_program.bc"
+OUT="$wrap/output"
+
+# The target: any whole-program bitcode, or pdftotext's by default.
+if [ -n "${TARGET_BC:-}" ]; then
+    # SUT=rerun writes pdftotext's bitcode to $TARGET_BC: it would overwrite
+    # the given target.
+    if [ "${SUT:-}" = "rerun" ]; then
+        echo "ERROR: SUT=rerun rebuilds pdftotext; do not combine it with TARGET_BC" >&2
+        exit 1
+    fi
+    [ -f "$TARGET_BC" ] \
+        || { echo "ERROR: TARGET_BC=$TARGET_BC not found" >&2; exit 1; }
+    TARGET_BC="$(cd "$(dirname "$TARGET_BC")" && pwd)/$(basename "$TARGET_BC")"
+    # First bytes of LLVM bitcode: raw, or with the wrapper header. Catches
+    # passing the program itself instead of the .bc extract-bc made from it.
+    case "$(head -c 4 "$TARGET_BC" | od -An -tx1 | tr -d ' \n')" in
+        4243c0de|dec0170b) ;;
+        *) echo "ERROR: $TARGET_BC is not LLVM bitcode (pass extract-bc's .bc output)" >&2; exit 1 ;;
+    esac
+    # $OUT is wiped below, before the bitcode is copied into it.
+    case "$TARGET_BC" in
+        "$OUT"/*) echo "ERROR: TARGET_BC must not be inside $OUT (it is wiped)" >&2; exit 1 ;;
+    esac
+else
+    TARGET_BC="$wrap/targets/xpdf-4.06_2/build/xpdf/whole_program.bc"
+fi
+echo "Target bitcode: $TARGET_BC"
 
 # # ------------------------------------------------------------------ #
 # # Optional: rebuild the target and extract its whole-program bitcode  #
