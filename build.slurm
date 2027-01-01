@@ -261,25 +261,6 @@ cmake -B "$wrap/build" -S "$wrap" \
 cmake --build "$wrap/build" -j"$(nproc)"
 
 # ------------------------------------------------------------------ #
-# Harness + trap runtime -> fuzzbiosis.o. Built WITHOUT the redirect  #
-# pass. $wrap/include provides config.h (TRAP_VIRGIN_WORDS, SHM_ID,   #
-# ...), which must match AFL++'s so the maps agree.                   #
-# ------------------------------------------------------------------ #
-echo "Building harness and trap runtime"
-for f in fuzzbiosis_shared fuzzbiosis_harness; do
-    "$BIN_PATH/clang" -O2 -funroll-loops -I "$wrap/include" \
-        -c "$wrap/wrapper/$f.c" -o "$OUT/$f.o"
-done
-
-echo "Building harness bitcode for normal fuzzers that are not fuzzbiosis"
-for f in shared forkserver persistent; do
-    "$BIN_PATH/clang" -O2 -funroll-loops -I "$wrap/include" \
-        -c -emit-llvm "$wrap/wrapper/$f.c" -o "$OUT/$f.bc"
-done
-
-"$BIN_PATH/clang++" -r -o "$OUT/fuzzbiosis.o" "$OUT/fuzzbiosis_harness.o" "$OUT/fuzzbiosis_shared.o"
-
-# ------------------------------------------------------------------ #
 # Instrumentation and de-instrumentation tools                        #
 # ------------------------------------------------------------------ #
 echo "Building edge-only binary"
@@ -355,14 +336,60 @@ RUNTIME=("$OUT/fuzzbiosis_global.o" "$OUT/fuzzbiosis_filer.o" "$OUT/fuzzbiosis_l
 # into the __cls_glob snapshot region)                                #
 # ------------------------------------------------------------------ #
 echo "Instrumenting (7-9: $REENTRANT_COV; fork server: $FSRV_COVS)"
-"$OUT/edge" -c "$REENTRANT_COV" "$OUT/fuzzbiosis.ll" "$OUT/fuzzbiosis.ll"
-"$OUT/edge" -c "$REENTRANT_COV" "$OUT/ipc_persisent.ll" "$OUT/ipc_persisent.ll"
+instrument() { # level in.ll out.ll   (edge.log: the probe counts, read below)
+    "$OUT/edge" -c "$1" "$2" "$3" 2>&1 | tee -a "$OUT/edge.log"
+}
+: > "$OUT/edge.log"
+instrument "$REENTRANT_COV" "$OUT/fuzzbiosis.ll" "$OUT/fuzzbiosis.ll"
+instrument "$REENTRANT_COV" "$OUT/ipc_persisent.ll" "$OUT/ipc_persisent.ll"
 for lvl in $FSRV_COVS; do
-    "$OUT/edge" -c "$lvl" "$OUT/ipc_forkserver.ll" "$OUT/ipc_forkserver_$lvl.ll"
+    instrument "$lvl" "$OUT/ipc_forkserver.ll" "$OUT/ipc_forkserver_$lvl.ll"
 done
 # Only the instrumented copies are used from here on; keeping the
 # uninstrumented one around would invite linking it by mistake.
 rm -f "$OUT/ipc_forkserver.ll"
+
+# ------------------------------------------------------------------ #
+# Trap map size: one u32 per probe id (0 .. count-1). 1 << 16, or the #
+# next power of two that holds this target's largest probe count. The #
+# harness and both afl-fuzz builds below are compiled with the same   #
+# value, so it overrides the default in their config.h.               #
+# ------------------------------------------------------------------ #
+PROBES="$(awk '/^meta_id count /{ if ($3 + 0 > max) max = $3 + 0 } END { print max + 0 }' "$OUT/edge.log")"
+[ "$PROBES" -gt 0 ] \
+    || { echo "ERROR: no probe count in $OUT/edge.log (nothing instrumented?)" >&2; exit 1; }
+TRAP_WORDS=$((1 << 16))
+while [ "$TRAP_WORDS" -lt "$PROBES" ]; do TRAP_WORDS=$((TRAP_WORDS * 2)); done
+TRAP_DEF="-DTRAP_VIRGIN_WORDS=$TRAP_WORDS"
+echo "Trap map: $TRAP_WORDS entries for $PROBES probes"
+
+# AFL_MAP_SIZE for the run scripts (variants 8-9). afl-fuzz stops when its
+# coverage count passes it. That count adds up loop buckets too, so it can
+# be higher than the number of probes: leave room.
+if [ "$TRAP_WORDS" -gt $((1 << 16)) ]; then
+    echo $((TRAP_WORDS * 4)) > "$OUT/afl_map_size"
+else
+    echo "$TRAP_WORDS" > "$OUT/afl_map_size"
+fi
+
+# ------------------------------------------------------------------ #
+# Harness + trap runtime -> fuzzbiosis.o. Built WITHOUT the redirect  #
+# pass. $wrap/include provides config.h (SHM_ID, ...), which must     #
+# match AFL++'s. Built after the instrumentation, with its map size.  #
+# ------------------------------------------------------------------ #
+echo "Building harness and trap runtime"
+for f in fuzzbiosis_shared fuzzbiosis_harness; do
+    "$BIN_PATH/clang" -O2 -funroll-loops -I "$wrap/include" "$TRAP_DEF" \
+        -c "$wrap/wrapper/$f.c" -o "$OUT/$f.o"
+done
+
+echo "Building harness bitcode for normal fuzzers that are not fuzzbiosis"
+for f in shared forkserver persistent; do
+    "$BIN_PATH/clang" -O2 -funroll-loops -I "$wrap/include" "$TRAP_DEF" \
+        -c -emit-llvm "$wrap/wrapper/$f.c" -o "$OUT/$f.bc"
+done
+
+"$BIN_PATH/clang++" -r -o "$OUT/fuzzbiosis.o" "$OUT/fuzzbiosis_harness.o" "$OUT/fuzzbiosis_shared.o"
 
 # ------------------------------------------------------------------ #
 # Target object: code generation only. Must match stage 2 of the      #
@@ -405,7 +432,7 @@ fi
 
 echo "Building afl-fuzz (Fuzzbiosis: target linked in) in $AFLPP"
 rm -f "$AFLPP"/src/*.o "$AFLPP/afl-fuzz" "$AFLPP/afl-fuzz-relink.sh"
-make -C "$AFLPP" afl-fuzz NO_PYTHON=1 NO_NYX=1 \
+CFLAGS="${CFLAGS:--O2} $TRAP_DEF" make -C "$AFLPP" afl-fuzz NO_PYTHON=1 NO_NYX=1 \
     CC="$(command -v gcc)" \
     TARGET_LIB="$OUT/libtarget.a" \
     FUZZBIOSIS_LDFLAGS="${LINK_FLAGS[*]}" \
@@ -422,11 +449,11 @@ nm "$AFLPP/afl-fuzz" | grep " T LLVMFuzzerTestOneInput$" >/dev/null \
 # ------------------------------------------------------------------ #
 # afl-fuzz for (1) and (2): plain build of the $IPC_BRANCH branch.    #
 # Clean first for the same reasons as above. Its config.h must agree  #
-# with $wrap/include/config.h (map sizes, SHM_ID) like $AFLPP's does. #
+# with $wrap/include/config.h (SHM_ID, ...) like $AFLPP's does.       #
 # ------------------------------------------------------------------ #
 echo "Building afl-fuzz (fork server, $IPC_BRANCH) in $AFLPP_IPC"
 rm -f "$AFLPP_IPC"/src/*.o "$AFLPP_IPC/afl-fuzz"
-make -C "$AFLPP_IPC" afl-fuzz NO_PYTHON=1 NO_NYX=1 CC="$(command -v gcc)"
+CFLAGS="${CFLAGS:--O2} $TRAP_DEF" make -C "$AFLPP_IPC" afl-fuzz NO_PYTHON=1 NO_NYX=1 CC="$(command -v gcc)"
 
 [ -x "$AFLPP_IPC/afl-fuzz" ] \
     || { echo "ERROR: $AFLPP_IPC/afl-fuzz was not built" >&2; exit 1; }

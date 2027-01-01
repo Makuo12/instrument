@@ -436,8 +436,7 @@ void collect_traps(void)
     {
         log_line(
             "highest trap id %u does not fit TRAP_VIRGIN_WORDS (%u): "
-            "raise TRAP_VIRGIN_WORDS in AFL++ config.h, then rebuild "
-            "afl-fuzz and the harness\n",
+            "rebuild with build.slurm, which sizes the map for the target\n",
             max_id, (unsigned)TRAP_VIRGIN_WORDS);
         fatal_exit(EXIT_FAILURE);
     }

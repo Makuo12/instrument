@@ -302,7 +302,9 @@ run_one() {
         # (otherwise "No instrumentation detected"); the trap-only build
         # ignores it.
         export AFL_TRAP_MODE=1
-        export AFL_MAP_SIZE=65536
+        # Written by build.slurm: larger for targets with many probes.
+        AFL_MAP_SIZE="$(cat "$BUILD_OUT/afl_map_size" 2>/dev/null || echo 65536)"
+        export AFL_MAP_SIZE
         # The target's own arguments: @@ = the in-memory input file.
         export FUZZBIOSIS_TARGET_ARGS="$TARGET_ARGS"
         trap_records "$DEINSTR" fuzzbiosis

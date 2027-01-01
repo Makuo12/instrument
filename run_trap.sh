@@ -405,7 +405,9 @@ run_one() {
 
         export LOG_FILE="$OUTROOT/fuzzer_log_file" # trap runtime log, ends up in the tarball
         export AFL_TRAP_MODE=1
-        export AFL_MAP_SIZE=65536
+        # Written by build.slurm: larger for targets with many probes.
+        AFL_MAP_SIZE="$(cat "$BUILD_OUT/afl_map_size" 2>/dev/null || echo 65536)"
+        export AFL_MAP_SIZE
         export FUZZBIOSIS_TARGET_ARGS="$TARGET_ARGS"   # @@ = the in-memory input
         trap_records fuzzbiosis
         export FUZZBIOSIS_RESET_LOG="$FASTROOT/fuzzer_reset_log.txt"

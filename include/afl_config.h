@@ -556,8 +556,9 @@ We add 4 byte for one u32 length field. */
 #endif
 #define TRAP_SHM_ENV_VAR SHM_ID
 
-/* u32 entries in the virgin map (= trap id space). The harness checks ids
-   against MAP_SIZE, so keep both equal. */
+/* u32 entries in the virgin map (= trap id space). Only the default:
+   build.slurm passes -DTRAP_VIRGIN_WORDS=... to the harness and to both
+   afl-fuzz builds, sized for the target. All three must agree. */
 #ifndef TRAP_VIRGIN_WORDS
 #define TRAP_VIRGIN_WORDS MAP_SIZE
 #endif
