@@ -32,6 +32,12 @@ extern uint32_t *trace_bits;
  * 0 = write addresses to ORACLE_* files (oracle mode) */
 extern int for_de_instrument;
 
+typedef enum {
+    TRAP_DISABLED,
+    META_ID_NOT_FOUND,
+    META_ID_FOUND
+}TrapCheck;
+
 /* ------------------------------------------------------------------ */
 /* Provided by each harness (forkserver.c / persistent.c)             */
 /* ------------------------------------------------------------------ */
@@ -67,5 +73,6 @@ void meta_data_dump(int32_t meta_id, uintptr_t addr);
 void loop_threshold_write(int32_t meta_id, int32_t cmp_value, uintptr_t addr);
 void record_hit(int32_t idx, uint32_t val, int is_loop);
 void setup_signal(void);
+void resume_traps(void);
 
 #endif /* SHARED_H_ */

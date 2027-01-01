@@ -199,8 +199,10 @@ FB_EXPORT void fuzzbiosis_runtime_init(void)
     collect_traps();
     make_pages_shared();
 
+    resume_trap();
     setup_shm();
     setup_signal(); /* SIGTRAP: the self-disabling probes */
+
 
     if (__fuzzbiosis_setup_global())
     {

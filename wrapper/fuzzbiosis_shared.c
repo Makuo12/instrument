@@ -1,6 +1,9 @@
 #define _GNU_SOURCE
 #include "shared.h"
 #include <signal.h>
+#include <inttypes.h>
+#include <stdbool.h>
+#include <string.h>
 #include <sys/ipc.h>
 #include <sys/mman.h>
 #include <sys/shm.h>
@@ -78,7 +81,7 @@ static int open_append_env(const char *env_name)
     }
 
     /* O_APPEND: every write lands at the end, even after a restart. */
-    int fd = open(path, O_CREAT | O_WRONLY | O_APPEND, 0644);
+    int fd = open(path, O_CREAT | O_RDWR | O_APPEND, 0644);
     if (fd < 0)
     {
         log_line("cannot open %s (%s): %s\n", env_name, path, strerror(errno));
@@ -99,6 +102,18 @@ void setup_fd(void)
         oracle_loop_threshold_fd = open_append_env(ORACLE_LOOP_THRESHOLD_FILE);
         oracle_meta_file_fd = open_append_env(ORACLE_META_DATA_FILE);
     }
+}
+
+static FILE *open_read_env(const char *env_name)
+{
+    const char *path = getenv(env_name);
+    FILE *fp = path ? fopen(path, "r") : NULL;
+    if (!fp)
+    {
+        log_line("resume_traps: cannot read %s\n", env_name);
+        fatal_exit(EXIT_FAILURE);
+    }
+    return fp;
 }
 
 /* ------------------------------------------------------------------ */
@@ -192,17 +207,14 @@ static size_t fmt_i32(char *p, int32_t v)
 void meta_data_dump(int32_t meta_id, uintptr_t addr)
 {
     char buf[64];
-    size_t n;
     int fd;
-
+    size_t n = fmt_i32(buf, meta_id);
     if (for_de_instrument)
     {
-        n = fmt_i32(buf, meta_id);
         fd = meta_file_fd;
     }
     else
     {
-        n = fmt_uptr(buf, addr);
         fd = oracle_meta_file_fd;
     }
     buf[n++] = '\n';
@@ -214,17 +226,14 @@ void meta_data_dump(int32_t meta_id, uintptr_t addr)
 void loop_threshold_write(int32_t meta_id, int32_t cmp_value, uintptr_t addr)
 {
     char buf[64];
-    size_t n;
     int fd;
-
+    size_t n = fmt_i32(buf, meta_id);
     if (for_de_instrument)
     {
-        n = fmt_i32(buf, meta_id);
         fd = loop_threshold_fd;
     }
     else
     {
-        n = fmt_uptr(buf, addr);
         fd = oracle_loop_threshold_fd;
     }
     buf[n++] = ',';
@@ -252,6 +261,13 @@ void record_hit(int32_t idx, uint32_t val, int is_loop)
         trace_bits[3]++; /* new or higher loop bucket */
     if (old == 0 && is_loop)
         trace_bits[1]++; /* loop header hit for the first time */
+}
+
+bool layout_ok(uint8_t *cmp)
+{
+    return cmp[0] == 0x3d &&                                      // cmp eax, imm32
+           cmp[5] == 0x7e &&                                      // jle rel8
+           cmp[16] == 0x83 && cmp[17] == 0xc0 && cmp[18] == 0x01; // addl $1,%eax
 }
 
 /* ------------------------------------------------------------------ */
@@ -300,11 +316,8 @@ void trap_handler(int sig, siginfo_t *info, void *ctx)
         {
             unsigned char *cmp = (unsigned char *)(addr - 7);
 
-            int layout_ok = cmp[0] == 0x3d &&                                      // cmp eax, imm32
-                            cmp[5] == 0x7e &&                                      // jle rel8
-                            cmp[16] == 0x83 && cmp[17] == 0xc0 && cmp[18] == 0x01; // addl $1,%eax
 
-            if (layout_ok)
+            if (layout_ok(cmp))
             {
                 memset(cmp, 0x90, 19);   // cmp(5) + jle(2) + trap/nops/id(9) + addl(3)
                 resume_addr = addr + 12; // the store
@@ -437,6 +450,18 @@ typedef struct
 static trap_entry *g_traps;
 static size_t g_trap_count;
 
+int compare_traps(const void *a, const void *b)
+{
+    const trap_entry *ap = a;
+    const trap_entry *bp = b;
+
+    if (ap->id > bp->id)
+        return 1; // a comes after b
+    if (ap->id < bp->id)
+        return -1; // a comes before b
+    return 0;
+}
+
 void collect_traps(void)
 {
     size_t n = (size_t)(__stop___traps - __start___traps);
@@ -476,6 +501,7 @@ void collect_traps(void)
             max_id, (unsigned)TRAP_VIRGIN_WORDS);
         fatal_exit(EXIT_FAILURE);
     }
+    qsort(g_traps, g_trap_count, sizeof(trap_entry), compare_traps);
 }
 
 /* In-process: make the pages that hold traps writable. (Name kept so the
@@ -502,7 +528,7 @@ void make_pages_shared(void)
     {
         uintptr_t addr = (uintptr_t)g_traps[i].addr;
         uintptr_t start = addr - (g_traps[i].is_loop ? 7 : 0);
-        uintptr_t end = addr + (g_traps[i].is_loop ? 9 : 5) - 1;
+        uintptr_t end = addr + (g_traps[i].is_loop ? 12 : 5) - 1; // was 9
         if (start < lo)
             lo = start;
         if (end > hi)
@@ -514,8 +540,146 @@ void make_pages_shared(void)
 
     if (mprotect((void *)base, len, PROT_READ | PROT_WRITE | PROT_EXEC) != 0)
     {
-        log_line("mprotect %p (+%zu) failed: %s\n", (void *)base, len,
-                 strerror(errno));
+        log_line("mprotect %p (+%zu) failed: %s\n", (void *)base, len, strerror(errno));
         fatal_exit(EXIT_FAILURE);
     }
+}
+
+trap_entry * search_g_trap(const trap_entry* g_traps, ssize_t start, ssize_t len, int32_t value) {
+    if (start > len) {
+        return NULL;
+    }
+    ssize_t mid = (len+start) / 2;
+    if (g_traps[mid].id == value) {
+        return &g_traps[mid];
+    } else if (g_traps[mid].id < value) {
+        return search_g_trap(g_traps, mid+1, len, value);
+    } else {
+        return search_g_trap(g_traps, start, mid-1, value);
+    }
+}
+
+TrapCheck check_trap(const trap_entry entry) {
+    const uint8_t * trap = (uint8_t *)entry.addr;
+    int32_t id = -1;
+    if (*trap == 0x90) return TRAP_DISABLED;
+    if (entry.is_loop) {
+        memcpy(&id, trap + 5, sizeof id);
+    } else {
+        memcpy(&id, trap + 1, sizeof id);
+    }
+    if (entry.id == id) {
+        return META_ID_FOUND;
+    } else {
+        log_line("in memory id: %d-in entry id: %d -> for address %p", id, entry.id, entry.addr);
+        return META_ID_NOT_FOUND;
+    }
+}
+
+void disable_trap(const trap_entry entry) {
+    const uint8_t * trap = (uint8_t *)entry.addr;
+    switch (check_trap(entry)) {
+        case TRAP_DISABLED: {return;}
+        case META_ID_NOT_FOUND: {
+            fatal_exit(EXIT_FAILURE);
+        }
+        case META_ID_FOUND: {
+            if (entry.is_loop) {
+                uint8_t *cmp = trap - 7;
+                if (layout_ok(cmp))
+                    memset(cmp, 0x90, 19);
+                else
+                    memset(trap, 0x90, 9);
+            }  else {
+                memset(trap, 0x90, 5); // cmp(5) + jle(2) + trap/nops/id(9) + addl(3)
+            }
+        }
+    }
+    return;
+}
+
+void raise_threshold(const trap_entry entry, int32_t threshold)
+{
+    uint8_t *trap = (uint8_t *)entry.addr;
+    if (!entry.is_loop)
+        return;
+
+    switch (check_trap(entry))
+    {
+    case TRAP_DISABLED:
+        return;
+    case META_ID_NOT_FOUND:
+        fatal_exit(EXIT_FAILURE);
+        break;
+    case META_ID_FOUND:
+    {
+        uint8_t *cmp = trap - 7;
+        int32_t current;
+        if (cmp[0] != 0x3d)
+            return; // not cmp eax, imm32
+        memcpy(&current, cmp + 1, sizeof current);
+        if (threshold > current)
+            memcpy(cmp + 1, &threshold, sizeof threshold);
+        break;
+    }
+    }
+}
+
+
+/* Patch every trap with this id. Returns how many matched. */
+static size_t disable_all(uint32_t id)
+{
+    size_t matches = 0;
+    for (size_t i = 0; i < g_trap_count; i++)
+    {
+        if (g_traps[i].id == id)
+        {
+            disable_trap(g_traps[i]);
+            matches++;
+        }
+    }
+    return matches;
+}
+
+static size_t raise_all(uint32_t id, int32_t threshold)
+{
+    size_t matches = 0;
+    for (size_t i = 0; i < g_trap_count; i++)
+    {
+        if (g_traps[i].id == id)
+        {
+            raise_threshold(g_traps[i], threshold);
+            matches++;
+        }
+    }
+    return matches;
+}
+
+void resume_traps(void) {
+    uint32_t id, threshold;
+    FILE *threshold_fp;
+    FILE *id_fp;
+    if (for_de_instrument)
+    {
+        threshold_fp = open_read_env(LOOP_THRESHOLD_FILE); 
+        id_fp = open_read_env(META_DATA_FILE); 
+    }
+    else
+    {
+        threshold_fp = open_read_env(ORACLE_LOOP_THRESHOLD_FILE); 
+        id_fp = open_read_env(ORACLE_META_DATA_FILE); 
+    }
+    while (fscanf(threshold_fp, "%" SCNu32 ",%" SCNu32, &id, &threshold) == 2)
+    {
+        if (raise_all(id, threshold) == 0)
+            log_line("threshold id %" PRIu32 " not found\n", id);
+    }
+    fclose(threshold_fp);
+
+    while (fscanf(id_fp, "%" SCNu32, &id) == 1)
+    {
+        if (disable_all(id) == 0)
+            log_line("meta id %" PRIu32 " not found\n", id);
+    }
+    fclose(id_fp);
 }
