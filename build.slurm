@@ -280,7 +280,7 @@ echo "Building de-instrumentation tool"
 # IR passes. fuzzbiosis-rename only renames main -> target_main.     #
 # fuzzbiosis-redirect renames main -> target_main, gathers            #
 # the target's globals into __cls_glob, and redirects libc/C++ calls  #
-# (malloc, fopen, exit, operator new, ...) to the closure runtime.    #
+# (malloc, fopen, exit, signal, ...) to the closure runtime.          #
 # Applied to the stored IR: the codegen below (and every rebuild)     #
 # uses -disable-llvm-passes, which also skips pass plugins.           #
 # ------------------------------------------------------------------ #
@@ -304,8 +304,9 @@ echo "Disassembling bitcode to LLVM IR"
 
 # The redirect must have caught every call: a leftover declaration of one of
 # these means the target would bypass the reset (or, for exit, end the
-# process: in-process that is afl-fuzz itself).
-if grep -E '^declare .*@(malloc|calloc|realloc|free|exit|_exit|_Exit|fopen|_Znwm|_ZdlPv|mmap)\(' \
+# process: in-process that is afl-fuzz itself; or, for signal, replace
+# afl-fuzz's handlers).
+if grep -E '^declare .*@(malloc|calloc|realloc|free|exit|_exit|_Exit|fopen|_Znwm|_ZdlPv|mmap|sigaction|signal|__sysv_signal)\(' \
         "$OUT/fuzzbiosis.ll"; then
     echo "ERROR: fuzzbiosis.ll still declares the libc functions above (redirect pass not applied?)" >&2
     exit 1
@@ -319,7 +320,7 @@ grep -q '^define .*@target_main(' "$OUT/ipc_forkserver.ll" \
 # The objects stay in output/: rebuilds bundle them (DE_LINK_EXTRA).  #
 # ------------------------------------------------------------------ #
 echo "Building closure runtime"
-for f in global filer mem_track mmap log; do
+for f in global filer mem_track mmap signal log; do
     if [[ $f = "mem_track" ]]; then
         "$BIN_PATH/clang++" -O2 -funroll-loops -I "$wrap/include" \
             -c "$wrap/track/fuzzbiosis_$f.cpp" -o "$OUT/fuzzbiosis_cpp_$f.o"
@@ -328,7 +329,7 @@ for f in global filer mem_track mmap log; do
         -c "$wrap/track/fuzzbiosis_$f.c" -o "$OUT/fuzzbiosis_$f.o"
 done
 
-RUNTIME=("$OUT/fuzzbiosis_global.o" "$OUT/fuzzbiosis_filer.o" "$OUT/fuzzbiosis_log.o" "$OUT/fuzzbiosis_mem_track.o" "$OUT/fuzzbiosis_mmap.o" "$OUT/fuzzbiosis_cpp_mem_track.o")
+RUNTIME=("$OUT/fuzzbiosis_global.o" "$OUT/fuzzbiosis_filer.o" "$OUT/fuzzbiosis_log.o" "$OUT/fuzzbiosis_mem_track.o" "$OUT/fuzzbiosis_mmap.o" "$OUT/fuzzbiosis_signal.o" "$OUT/fuzzbiosis_cpp_mem_track.o")
 "$BIN_PATH/clang" -r -o "$OUT/track.o" "${RUNTIME[@]}"
 
 # ------------------------------------------------------------------ #
@@ -358,7 +359,7 @@ rm -f "$OUT/ipc_forkserver.ll"
 PROBES="$(awk '/^meta_id count /{ if ($3 + 0 > max) max = $3 + 0 } END { print max + 0 }' "$OUT/edge.log")"
 [ "$PROBES" -gt 0 ] \
     || { echo "ERROR: no probe count in $OUT/edge.log (nothing instrumented?)" >&2; exit 1; }
-TRAP_WORDS=$((1 << 16))
+TRAP_WORDS=65536   # 1 << 16
 while [ "$TRAP_WORDS" -lt "$PROBES" ]; do TRAP_WORDS=$((TRAP_WORDS * 2)); done
 TRAP_DEF="-DTRAP_VIRGIN_WORDS=$TRAP_WORDS"
 echo "Trap map: $TRAP_WORDS entries for $PROBES probes"
@@ -366,7 +367,7 @@ echo "Trap map: $TRAP_WORDS entries for $PROBES probes"
 # AFL_MAP_SIZE for the run scripts (variants 8-9). afl-fuzz stops when its
 # coverage count passes it. That count adds up loop buckets too, so it can
 # be higher than the number of probes: leave room.
-if [ "$TRAP_WORDS" -gt $((1 << 16)) ]; then
+if [ "$TRAP_WORDS" -gt 65536 ]; then
     echo $((TRAP_WORDS * 4)) > "$OUT/afl_map_size"
 else
     echo "$TRAP_WORDS" > "$OUT/afl_map_size"

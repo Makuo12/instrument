@@ -20,6 +20,7 @@
 //      new/del  (fuzzbiosis_new.cpp):      operator new/delete (mangled names)
 //      mappings (fuzzbiosis_mmap_track.c): mmap, munmap, shmat, shmdt
 //      files    (fuzzbiosis_filer.c):      fopen, fdopen, popen, fclose, ...
+//      signals  (fuzzbiosis_signal.c):     sigaction, signal, ...
 //      exit     (the harness):             exit, _exit, _Exit
 //
 //      malloc -> __fuzzbiosis_malloc
@@ -40,7 +41,8 @@
 // link time, but only on target functions (see FuzzbiosisRedirectPass).
 //
 // Do NOT compile the runtime (fuzzbiosis_mem_track.c, fuzzbiosis_new.cpp,
-// fuzzbiosis_mmap_track.c, fuzzbiosis_filer.c, global.c) with this plugin:
+// fuzzbiosis_mmap_track.c, fuzzbiosis_filer.c, fuzzbiosis_signal.c, global.c)
+// with this plugin:
 // the runtime must call the real libc functions, and its own state must stay
 // out of the snapshot. As a safeguard, both passes leave a module alone if it
 // defines any __fuzzbiosis_ function.
@@ -94,7 +96,9 @@ namespace
   //   - some glibc versions' <string.h> turns strdup()/strndup() into
   //     __strdup()/__strndup();
   //   - with _FILE_OFFSET_BITS=64, fopen/freopen/tmpfile/mmap are redirected
-  //     to fopen64/freopen64/tmpfile64/mmap64.
+  //     to fopen64/freopen64/tmpfile64/mmap64;
+  //   - with -std=c11 and _XOPEN_SOURCE (ffmpeg), <signal.h> turns signal()
+  //     into __sysv_signal().
   // Without these entries those calls would bypass tracking.
   //
   // main() is NOT in this table: it is renamed separately (renameMain). Listing
@@ -162,6 +166,16 @@ namespace
       {"popen", "popen"},
       {"fclose", "fclose"},
       {"pclose", "pclose"},
+
+      // ---- signal handlers: fuzzbiosis_signal.c ----
+      // Signals that afl-fuzz or the trap runtime handles keep our handler;
+      // the target's request for any other signal goes through.
+      {"sigaction", "sigaction"},
+      {"signal", "signal"},
+      {"bsd_signal", "signal"},
+      {"ssignal", "signal"},
+      {"sysv_signal", "sysv_signal"},
+      {"__sysv_signal", "sysv_signal"},
   };
 
   // True if this module is (part of) the runtime itself.
