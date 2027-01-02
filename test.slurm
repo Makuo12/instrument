@@ -77,6 +77,7 @@ mkdir -p "$tmp_input" "$OUTROOT" "$RESULTS_DIR" "$FASTROOT"
 export LOG_FILE="$OUTROOT/fuzzer_log_file"         # trap runtime log
 export FUZZBIOSIS_RESET_LOG="$OUTROOT/reset_log"   # what each reset cleaned up
 export AFL_TRAP_MODE=1
+export AFL_TRAP_DET="${AFL_TRAP_DET:-critical}"   # deterministic style
 export FUZZBIOSIS_TARGET_ARGS="${FUZZBIOSIS_TARGET_ARGS:-@@ /dev/null}"
 export FOR_DE_INSTRUMENT=1
 export META_DATA_FILE="$FASTROOT/fuzzer_meta_data.txt"
@@ -100,7 +101,7 @@ trap '[ -n "$FUZZ_PID" ] && kill -INT "$FUZZ_PID" 2>/dev/null || true' TERM INT
 
 rc=0
 taskset -c "$CORE" timeout -s INT --kill-after=120 "$FUZZ_SECONDS" \
-    "$FUZZ_BIN" -z -i "$tmp_input" -o "$OUTROOT" -t 5000 -m 2048 -- \
+    "$FUZZ_BIN" -i "$tmp_input" -o "$OUTROOT" -t 5000 -m 2048 -- \
     /proc/self/exe &
 FUZZ_PID=$!
 wait "$FUZZ_PID" || rc=$?

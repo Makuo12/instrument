@@ -370,6 +370,7 @@ run_one() {
 
         export LOG_FILE="$OUTROOT/fuzzer_log_file" # trap runtime log, ends up in the tarball
         export AFL_TRAP_MODE=1
+        export AFL_TRAP_DET="${AFL_TRAP_DET:-critical}"   # deterministic style
         export AFL_MAP_SIZE=65536
         trap_records "$ELF"
 
@@ -405,6 +406,7 @@ run_one() {
 
         export LOG_FILE="$OUTROOT/fuzzer_log_file" # trap runtime log, ends up in the tarball
         export AFL_TRAP_MODE=1
+        export AFL_TRAP_DET="${AFL_TRAP_DET:-critical}"   # deterministic style
         # Written by build.slurm: larger for targets with many probes.
         AFL_MAP_SIZE="$(cat "$BUILD_OUT/afl_map_size" 2>/dev/null || echo 65536)"
         export AFL_MAP_SIZE
@@ -432,9 +434,11 @@ run_one() {
     local FUZZ_PID="" rc=0
     trap '[ -n "$FUZZ_PID" ] && kill -INT "$FUZZ_PID" 2>/dev/null || true' TERM INT
 
-    # -z: no deterministic stages. SIGINT makes afl-fuzz write final stats.
+    # No -z: deterministic stages on. In trap mode AFL_TRAP_DET picks the
+    # style (critical unless the caller sets another).
+    # SIGINT makes afl-fuzz write final stats.
     "${PIN[@]}" timeout -s INT --kill-after=120 "$FUZZ_SECONDS" \
-        "${LINEBUF[@]}" "$FUZZ_BIN" -z -i "$tmp_input" -o "$OUTROOT" -t 5000 -m 2048 -- \
+        "${LINEBUF[@]}" "$FUZZ_BIN" -i "$tmp_input" -o "$OUTROOT" -t 5000 -m 2048 -- \
         "${TARGET[@]}" &
     FUZZ_PID=$!
     wait "$FUZZ_PID" || rc=$?

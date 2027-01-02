@@ -152,6 +152,7 @@ run_one() {
         AFLPP_DIR="$(cd "$wrap/../AFLplusplus" && pwd)" \
             || { echo "Missing AFL++ checkout: $wrap/../AFLplusplus" >&2; return 1; }
         export AFL_TRAP_MODE=1
+        export AFL_TRAP_DET="${AFL_TRAP_DET:-critical}"   # deterministic style
         case "$FUZZER" in
         forkserver)
             runner="$wrap/forkserver"
@@ -253,12 +254,13 @@ run_one() {
     FUZZ_PID=""
     trap '[ -n "$FUZZ_PID" ] && kill -INT "$FUZZ_PID" 2>/dev/null || true' TERM INT
 
-    # All seven are AFL++: -z = no deterministic stages (-d is deprecated),
+    # No -z: deterministic stages on. In trap mode AFL_TRAP_DET picks the
+    # style (critical unless the caller sets another).
     # SIGINT makes afl-fuzz write its final stats before exiting.
     # pdftotext needs "@@ /dev/null" (input, output); the harness ignores the 2nd arg.
     rc=0
     taskset -c "$CORE" timeout -s INT --kill-after=120 "$FUZZ_SECONDS" \
-        "$FUZZ_BIN" -z -i "$tmp_input" -o "$OUTROOT" -t 5000 -m 2048 -- \
+        "$FUZZ_BIN" -i "$tmp_input" -o "$OUTROOT" -t 5000 -m 2048 -- \
         "$SUT" @@ /dev/null &
     FUZZ_PID=$!
     wait "$FUZZ_PID" || rc=$?
